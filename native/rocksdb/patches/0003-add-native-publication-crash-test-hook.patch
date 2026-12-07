@@ -1,0 +1,18 @@
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -2428,6 +2428,14 @@ class DocumentEngine {
+     }
+
+     if (!status.ok()) return StatusError(status, "compact");
++    const char* crash_after_install =
++        std::getenv("REVKV_NATIVE_TEST_ONLY_CRASH_AFTER_NATURAL_INSTALL");
++    if (integrated && call != nullptr &&
++        call->published.load(std::memory_order_relaxed) > 0 &&
++        crash_after_install != nullptr &&
++        std::strcmp(crash_after_install, "1") == 0) {
++      std::_Exit(86);
++    }
+     if (integrated) {
+       result = RecoverPublicationLocked(*target_key);
+       if (result.status != REVKV_NATIVE_OK) return result;

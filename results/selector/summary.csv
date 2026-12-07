@@ -1,0 +1,5 @@
+configuration,arm,rounds,requests_per_round,complete_Time_s,mean_TTFT_ms,remaining_prefill_per_run,correct,partial,incorrect,internal_decision_mean_ms,nested_geometry_mean_us
+Full,full,2,28,35.2551310915,463.4337226328041,274380,54,2,0,,
+Ordered,ordered,2,28,48.555666193,360.06630933012013,191007,54,2,0,,
+Folded,folded,2,28,37.4498169425,383.6478822964377,186136,54,2,0,,
+Selector,selector,2,28,34.297776721999995,383.2638614944049,209226,54,2,0,3.7763368214285715,39.30675

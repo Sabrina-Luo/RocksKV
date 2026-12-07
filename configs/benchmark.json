@@ -1,0 +1,105 @@
+{
+  "scope": "HISTORICAL_EXPERIMENT_CONFIGURATION_NOT_A_RUNTIME_PROFILE",
+  "system": {
+    "model": "Qwen3-8B",
+    "dtype": "BF16",
+    "device": "NVIDIA H800 PCIe",
+    "context_tokens": 32768,
+    "maximum_completion_tokens": 32,
+    "actual_apc_tokens": 32784,
+    "apc_blocks": 2049,
+    "block_tokens": 16,
+    "dram_bytes_including_staging": 8589934592,
+    "ssd_bytes": 34359738368,
+    "cache_construction": "LAZY",
+    "rounds": 2,
+    "business_order": "forward",
+    "configuration_orders": [
+      [
+        "b0",
+        "ordered",
+        "folded",
+        "never",
+        "fixed16",
+        "fixed64",
+        "metric",
+        "state",
+        "economic"
+      ],
+      [
+        "economic",
+        "state",
+        "metric",
+        "fixed64",
+        "fixed16",
+        "never",
+        "folded",
+        "ordered",
+        "b0"
+      ]
+    ]
+  },
+  "arms": [
+    {
+      "id": "b0",
+      "requested_view": "full",
+      "maintenance": "not_applicable"
+    },
+    {
+      "id": "ordered",
+      "requested_view": "ordered",
+      "maintenance": "never"
+    },
+    {
+      "id": "folded",
+      "requested_view": "folded",
+      "maintenance": "never"
+    },
+    {
+      "id": "never",
+      "requested_view": "auto",
+      "maintenance": "never"
+    },
+    {
+      "id": "fixed16",
+      "requested_view": "auto",
+      "maintenance": "fixed16"
+    },
+    {
+      "id": "fixed64",
+      "requested_view": "auto",
+      "maintenance": "fixed64"
+    },
+    {
+      "id": "metric",
+      "requested_view": "auto",
+      "maintenance": "existing_metric"
+    },
+    {
+      "id": "state",
+      "requested_view": "auto",
+      "maintenance": "revision_state_only"
+    },
+    {
+      "id": "economic",
+      "requested_view": "auto",
+      "maintenance": "adaptive"
+    }
+  ],
+  "trigger_semantics": {
+    "fixed": "After successful committed business update; per-document age reaches k; reset only on Native publication.",
+    "metric": "At original pre-query boundary with consecutive-query confirmation.",
+    "adaptive": "Qualified economic due OR independently confirmed Metric; Native CAS and verified publication."
+  },
+  "selector": {
+    "rounds": 2,
+    "versions": 26,
+    "requests_per_arm_per_round": 28,
+    "arms": [
+      "full",
+      "ordered",
+      "folded",
+      "selector"
+    ]
+  }
+}

@@ -1,0 +1,104 @@
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -49,6 +49,7 @@
+ 
+ constexpr char kDocumentColumnFamily[] = "revkv_documents_v1";
+ constexpr char kOwnerColumnFamily[] = "revkv_owner_ledger_v2";
++constexpr char kFormatGuardColumnFamily[] = "revkv_format_guard_v3";
+ constexpr char kFormatGuardKey[] = "\0REVKV_FORMAT_GUARD";
+ constexpr char kFormatGuardMagic[] = "RVKVFMT1";
+ constexpr char kOwnerSequenceKey[] = "M:sequence";
+@@ -1770,6 +1771,7 @@
+     ColumnFamilyOptions default_options;
+     ColumnFamilyOptions document_options;
+     ColumnFamilyOptions owner_options;
++    ColumnFamilyOptions format_guard_options;
+     document_options.merge_operator = merge_operator;
+     document_options.write_buffer_size = 256 * 1024;
+     // A policy intent is published as one regular flush, followed by a
+@@ -1780,12 +1782,14 @@
+     std::vector<ColumnFamilyDescriptor> descriptors{
+         ColumnFamilyDescriptor(kDefaultColumnFamilyName, default_options),
+         ColumnFamilyDescriptor(kDocumentColumnFamily, document_options),
+-        ColumnFamilyDescriptor(kOwnerColumnFamily, owner_options)};
++        ColumnFamilyDescriptor(kOwnerColumnFamily, owner_options),
++        ColumnFamilyDescriptor(kFormatGuardColumnFamily,
++                               format_guard_options)};
+     std::vector<ColumnFamilyHandle*> handles;
+     DB* db = nullptr;
+     Status status = DB::Open(db_options, path, descriptors, &handles, &db);
+     if (!status.ok()) return StatusError(status, "open");
+-    if (handles.size() != 3 || db == nullptr) {
++    if (handles.size() != 4 || db == nullptr) {
+       for (ColumnFamilyHandle* handle : handles) delete handle;
+       delete db;
+       return Error(REVKV_NATIVE_INTERNAL, "OPEN_INVARIANT",
+@@ -1802,8 +1806,8 @@
+                  : StatusError(status, "database identity");
+     }
+     std::unique_ptr<DocumentEngine> engine(new DocumentEngine(
+-        path, db, handles[0], handles[1], handles[2], std::move(runtime),
+-        std::move(merge_operator)));
++        path, db, handles[0], handles[1], handles[2], handles[3],
++        std::move(runtime), std::move(merge_operator)));
+     NativeResult guard = engine->EnsureFormatGuard();
+     if (guard.status != REVKV_NATIVE_OK) return guard;
+     NativeResult recovery = engine->RecoverAllPublications();
+@@ -1818,12 +1822,14 @@
+               std::to_string(kFormatGuardSchemaVersion) +
+               ",\"writer_version\":" + std::to_string(kWriterVersion) +
+-              "},\"opened\":true,\"owner_column_family\":"
+-              "\"revkv_owner_ledger_v2\","
++              "},\"format_guard_column_family\":"
++              "\"revkv_format_guard_v3\",\"opened\":true,"
++              "\"owner_column_family\":\"revkv_owner_ledger_v2\","
+               "\"schema\":\"revkv.native.open-result.v1\"}");
+   }
+ 
+   ~DocumentEngine() {
+     if (db_ != nullptr) {
++      delete format_guard_cf_;
+       delete owner_cf_;
+       delete document_cf_;
+       delete default_cf_;
+@@ -2882,6 +2888,7 @@
+   DocumentEngine(std::string path, DB* db, ColumnFamilyHandle* default_cf,
+                  ColumnFamilyHandle* document_cf,
+                  ColumnFamilyHandle* owner_cf,
++                 ColumnFamilyHandle* format_guard_cf,
+                  std::shared_ptr<RuntimeState> runtime,
+                  std::shared_ptr<DocumentMergeOperator> merge_operator)
+       : path_(std::move(path)),
+@@ -2889,13 +2896,14 @@
+         default_cf_(default_cf),
+         document_cf_(document_cf),
+         owner_cf_(owner_cf),
++        format_guard_cf_(format_guard_cf),
+         runtime_(std::move(runtime)),
+         merge_operator_(std::move(merge_operator)) {}
+ 
+   NativeResult EnsureFormatGuard() {
+     const std::string key(kFormatGuardKey, sizeof(kFormatGuardKey) - 1);
+     std::string encoded;
+-    Status status = db_->Get(ReadOptions(), document_cf_, key, &encoded);
++    Status status = db_->Get(ReadOptions(), format_guard_cf_, key, &encoded);
+     bool publish_current = status.IsNotFound();
+     if (!publish_current && !status.ok()) {
+       return StatusError(status, "format guard read");
+@@ -2935,7 +2943,7 @@
+     if (publish_current) {
+       WriteOptions options;
+       options.sync = true;
+-      status = db_->Put(options, document_cf_, key, EncodeFormatGuard());
++      status = db_->Put(options, format_guard_cf_, key, EncodeFormatGuard());
+       if (!status.ok()) return StatusError(status, "format guard publish");
+     }
+     return Ok("{\"forward_only\":true,"
+@@ -3096,6 +3103,7 @@
+   ColumnFamilyHandle* default_cf_;
+   ColumnFamilyHandle* document_cf_;
+   ColumnFamilyHandle* owner_cf_;
++  ColumnFamilyHandle* format_guard_cf_;
+   std::shared_ptr<RuntimeState> runtime_;
+   std::shared_ptr<DocumentMergeOperator> merge_operator_;
+   std::mutex write_mutex_;

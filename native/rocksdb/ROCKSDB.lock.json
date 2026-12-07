@@ -1,0 +1,103 @@
+{
+  "archive": {
+    "bytes": 13848209,
+    "sha256": "41d782ccb972a032425a5e5558dd44016efebac38bdeeb143a13a87d35e3a87d",
+    "url": "https://codeload.github.com/facebook/rocksdb/tar.gz/410c5623195ecbe4699b9b5a5f622c7325cec6fe"
+  },
+  "patches": [
+    {
+      "path": "native/rocksdb/patches/0001-revkv-integrate-document-rebase-into-compaction.patch",
+      "sha256": "22f7f404a611cf79dfbd237748e1fd74bdb2f2d895b3a3aaa2ed69cbccd60eb0"
+    },
+    {
+      "path": "native/rocksdb/patches/0002-add-native-owner-ledger-and-atomic-outbox.patch",
+      "sha256": "cddbc2c713d1a9ae115d680212766a6ad03aef5bb32fc83f3c1108a9e9cd9060"
+    },
+    {
+      "path": "native/rocksdb/patches/0003-add-native-publication-crash-test-hook.patch",
+      "sha256": "89cbabde355391533cdc920bae51fa502f77b42c7fe3a5ed0209fe709e055cc2"
+    },
+    {
+      "path": "native/rocksdb/patches/0004-arm-natural-rebase-in-patch-operands.patch",
+      "sha256": "d848c1d4f995b38f6292f87aa15b35c9818406ae74ed3721ca69b7d506759216"
+    },
+    {
+      "path": "native/rocksdb/patches/0005-fence-legacy-writers-with-format-column-family.patch",
+      "sha256": "fa6797ca03eae14e81681fcec41f2535782b9f05a724406b9415a84e8895497c"
+    },
+    {
+      "path": "native/rocksdb/patches/0006-preserve-semantic-intent-during-manual-physical-compaction.patch",
+      "sha256": "eea0036ee3f3522fe08e8a434ad2b101e832f2a2d1ec867cd2bb2cd6f5f57712"
+    },
+    {
+      "path": "native/rocksdb/patches/0007-persist-mutation-idempotency-across-rebase-and-reopen.patch",
+      "sha256": "4fe65bebbb1ca8c169e5cb7ba32a93698032039e2d7244e4cdf0bd15f4014bcb"
+    },
+    {
+      "path": "native/rocksdb/patches/0008-add-single-pass-latest-block-projections.patch",
+      "sha256": "9f9d3c1978b4a1ca50d373cfcdca9f833c09c9ee5f528041dc4021192765cfb5"
+    },
+    {
+      "path": "native/rocksdb/patches/0009-add-test-only-matched-sst-semantic-toggle.patch",
+      "sha256": "12c06c154043e47423f29263c48fd736a6d29d7478358cb411acc9545fa9c987"
+    },
+    {
+      "path": "native/rocksdb/patches/0010-add-compound-revisions-and-folded-updates-v2.patch",
+      "sha256": "8e1c9d761f705e65f886527cf2242889cf6541053e0c8177e5f6a3a72a58ea6e"
+    },
+    {
+      "path": "native/rocksdb/patches/0011-add-verified-coalesced-folded-fallback.patch",
+      "sha256": "a048990e425e2be4ebb34706a2e0c4d4ccb60d1958a7ff5678633c4d98886418"
+    },
+    {
+      "path": "native/rocksdb/patches/0012-bump-folded-latest-authoritative-renderer.patch",
+      "sha256": "e4300659e347d71e7d5be16b6760101edb80ab309b9337c84281a653d76840a1"
+    },
+    {
+      "path": "native/rocksdb/patches/0013-preserve-context-for-large-coalesced-folds.patch",
+      "sha256": "61eaa47934081801b78b62fd6aa2258e4bcc4f1162faf7ccb9ed4c5cd8cda1ce"
+    },
+    {
+      "path": "native/rocksdb/patches/0014-derive-folded-updates-from-native-patch-intervals.patch",
+      "sha256": "6e7f41328de3f81c0c3532b16967af3dd982aa5ea756cfbb9b70de6408f7d0b2"
+    },
+    {
+      "path": "native/rocksdb/patches/0015-add-lightweight-policy-metadata-read.patch",
+      "sha256": "652d1fd9f4b338a9e20f4d29c608e83368baffc6dde1511c37acdb3d9f4a919d"
+    },
+    {
+      "path": "native/rocksdb/patches/0016-arm-source-bound-plan-without-triggering-job.patch",
+      "sha256": "4ecbaeb8cdf2de12c77e562dc0f0fb9b97fef2961c6af4dda970a17cf772f2f6"
+    },
+    {
+      "path": "native/rocksdb/patches/0017-reuse-validated-text-within-full-merge.patch",
+      "sha256": "27fa93f9e98a8475f4a2654302487f9f5d179c4ec0f73b5b073de8f3c4b6d2fb"
+    },
+    {
+      "path": "native/rocksdb/patches/0018-index-installed-publications-and-point-read-ledger.patch",
+      "sha256": "61c1185c52ebd5969549834d592b6727ab862cf9a85956b0792975bbb1e374aa"
+    },
+    {
+      "path": "native/rocksdb/patches/0019-index-exact-owner-artifacts.patch",
+      "sha256": "040c2bcb4c9d004595221faf7f808ced5fd1e75a03e1f6c1a9453514cc0c298d"
+    }
+  ],
+  "patchset": {
+    "path": "native/rocksdb/PATCHSET",
+    "sha256": "02bea95f98b172c610c5cb68d19ec73e4033b0a6094c2614a0ca0e623f3e6287"
+  },
+  "patched_source_manifest": {
+    "algorithm": "sha256(sorted sha256sum output for every regular source file)",
+    "excluded": [
+      ".revkv-native-patch-sha256"
+    ],
+    "file_count": 2095,
+    "sha256": "0204444da9d6f447174b89133b6fef5911568b1ebe8aa2d39dda111acfd255f0"
+  },
+  "schema": "revkv.rocksdb-dependency-lock.v1",
+  "upstream": {
+    "repository": "https://github.com/facebook/rocksdb.git",
+    "sha": "410c5623195ecbe4699b9b5a5f622c7325cec6fe",
+    "tag": "v10.4.2"
+  }
+}

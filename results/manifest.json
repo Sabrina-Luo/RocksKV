@@ -1,0 +1,14 @@
+{
+  "scope": "REVIEWED_HISTORICAL_PROJECTIONS_NOT_RUNTIME_ATTESTATION",
+  "sha256": {
+    "selector/paired_quality.csv": "8490cd0a2298278614aac9d846d141903dba613302f246615b1aa12bd84a91db",
+    "selector/runs.csv": "d0b28f6bf5c4ab42fcc25ea6aae40dc1f5a247b3015f2dbc7c8949fbfd5eceb0",
+    "selector/summary.csv": "41568d50e297b6492424c76245f2a39391c43ca2a24173ec930fb22fe4fc83f6",
+    "selector/timing.json": "62dc423888263b92a4b55a468d548c7749d6a5a089a738b51cf8e1a6290e8370",
+    "system/nine_arms.csv": "6be2687e57eabbeea5e62aba6d84a1cab29bf40201034502052601d811fd6d82",
+    "system/rounds.csv": "b5381be12f826b8ebaf8b1b640bfb11d6cf0abf490f8478423b36ffb5ae630c2",
+    "system/requests.csv": "1dc1f5a4d79aa40e6e4b220fefd7133fc42f8d811b24c7742831753759550ede",
+    "selector/requests.csv": "8a84ef6fced7476bff0eda37389ea62d3146cb462de285f2cec8ffcfa10a4dfe",
+    "system/cache_configuration.csv": "abab10863db800ee4773ae6f28a4f868769c9852e4e2cd805586014f5db77590"
+  }
+}

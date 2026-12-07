@@ -1,0 +1,132 @@
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+index eb3e934..2f8b9cd 100644
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -1687,6 +1687,44 @@ Hash DeleteRequestDigest(const std::string& key, uint64_t expected_revision,
+ 
+ enum class ApplyResult { kApplied, kIdempotent, kConflict, kCorruption };
+ 
++// Private to one FullMerge invocation. This never persists or crosses a DB
++// read, document, thread, or generation. The first input is materialized with
++// the original byte/hash validation; every subsequent result is produced by
++// the unchanged checked Patch/CompoundPatch operation below.
++struct ValidatedMergeText {
++  bool valid = false;
++  StateIdentity source;
++  size_t patch_count = 0;
++  std::string latest;
++
++  bool Matches(const DocumentState& state) const {
++    return valid && source.epoch == state.epoch &&
++           source.generation == state.generation &&
++           source.revision == state.revision && source.hash == state.latest_hash &&
++           patch_count == state.patches.size();
++  }
++
++  void Install(const DocumentState& state, std::string value) {
++    source.epoch = state.epoch;
++    source.generation = state.generation;
++    source.revision = state.revision;
++    source.hash = state.latest_hash;
++    patch_count = state.patches.size();
++    latest = std::move(value);
++    valid = true;
++  }
++};
++
++bool MaterializeForApply(const DocumentState& state, std::string* latest,
++                         std::string* message, ValidatedMergeText* scratch) {
++  if (scratch != nullptr && scratch->Matches(state)) {
++    *latest = scratch->latest;
++    return true;
++  }
++  // A missing or mismatched scratch can never bypass the authoritative replay.
++  return Materialize(state, latest, message);
++}
++
+ bool LegacyStateContainsRequestId(const DocumentState& state,
+                                   const std::string& request_id) {
+   if (state.last_request_id == request_id) return true;
+@@ -1698,7 +1736,8 @@ bool LegacyStateContainsRequestId(const DocumentState& state,
+ }
+ 
+ ApplyResult ApplyPatch(const Patch& patch, DocumentState* state,
+-                       std::string* message) {
++                       std::string* message,
++                       ValidatedMergeText* scratch = nullptr) {
+   if (patch.compound_hunk_index != 0 || patch.compound_hunk_count != 1) {
+     *message = "compound Patch metadata requires ApplyCompoundPatches";
+     return ApplyResult::kCorruption;
+@@ -1734,7 +1773,9 @@ ApplyResult ApplyPatch(const Patch& patch, DocumentState* state,
+     return ApplyResult::kConflict;
+   }
+   std::string latest;
+-  if (!Materialize(*state, &latest, message)) return ApplyResult::kCorruption;
++  if (!MaterializeForApply(*state, &latest, message, scratch)) {
++    return ApplyResult::kCorruption;
++  }
+   if (patch.start > patch.end || patch.end > latest.size() ||
+       !IsUtf8Boundary(latest, patch.start) ||
+       !IsUtf8Boundary(latest, patch.end)) {
+@@ -1773,12 +1814,14 @@ ApplyResult ApplyPatch(const Patch& patch, DocumentState* state,
+   // fresh intent without losing the accumulated edit-cost observation.
+   state->natural_rebase_intent = false;
+   state->natural_rebase_source = StateIdentity{};
++  if (scratch != nullptr) scratch->Install(*state, std::move(latest));
+   return ApplyResult::kApplied;
+ }
+ 
+ ApplyResult ApplyCompoundPatches(const std::vector<Patch>& patches,
+                                  DocumentState* state,
+-                                 std::string* message) {
++                                 std::string* message,
++                                 ValidatedMergeText* scratch = nullptr) {
+   std::vector<const Patch*> group;
+   if (!CollectCompoundGroup(patches, 0, &group, message) ||
+       group.size() != patches.size()) {
+@@ -1786,7 +1829,7 @@ ApplyResult ApplyCompoundPatches(const std::vector<Patch>& patches,
+     return ApplyResult::kCorruption;
+   }
+   if (patches.size() == 1 && patches.front().compound_hunk_count == 1) {
+-    return ApplyPatch(patches.front(), state, message);
++    return ApplyPatch(patches.front(), state, message, scratch);
+   }
+   const Patch& first = patches.front();
+   if (state->deleted) {
+@@ -1831,7 +1874,9 @@ ApplyResult ApplyCompoundPatches(const std::vector<Patch>& patches,
+     return ApplyResult::kConflict;
+   }
+   std::string latest;
+-  if (!Materialize(*state, &latest, message)) return ApplyResult::kCorruption;
++  if (!MaterializeForApply(*state, &latest, message, scratch)) {
++    return ApplyResult::kCorruption;
++  }
+   std::string next;
+   if (!ApplyCompoundToContent(group, latest, &next, message)) {
+     return ApplyResult::kConflict;
+@@ -1846,6 +1891,7 @@ ApplyResult ApplyCompoundPatches(const std::vector<Patch>& patches,
+   }
+   state->natural_rebase_intent = false;
+   state->natural_rebase_source = StateIdentity{};
++  if (scratch != nullptr) scratch->Install(*state, std::move(next));
+   return ApplyResult::kApplied;
+ }
+ 
+@@ -2311,6 +2357,7 @@ class DocumentMergeOperator final : public MergeOperator,
+       merge_out->op_failure_scope = OpFailureScope::kMustMerge;
+       return false;
+     }
++    ValidatedMergeText scratch;
+     for (const Slice& operand : merge_in.operand_list) {
+       PatchOperand decoded;
+       if (!DecodeOperand(operand, &decoded)) {
+@@ -2329,7 +2376,8 @@ class DocumentMergeOperator final : public MergeOperator,
+         std::vector<Patch> owned_group;
+         owned_group.reserve(group.size());
+         for (const Patch* patch : group) owned_group.push_back(*patch);
+-        ApplyResult result = ApplyCompoundPatches(owned_group, &state, &message);
++        ApplyResult result =
++            ApplyCompoundPatches(owned_group, &state, &message, &scratch);
+         if (result == ApplyResult::kConflict ||
+             result == ApplyResult::kCorruption) {
+           merge_out->op_failure_scope = OpFailureScope::kMustMerge;

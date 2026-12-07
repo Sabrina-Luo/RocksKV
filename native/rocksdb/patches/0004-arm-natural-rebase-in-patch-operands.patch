@@ -1,0 +1,532 @@
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -24,6 +24,7 @@
+ #include <shared_mutex>
+ #include <sstream>
+ #include <string>
++#include <thread>
+ #include <unordered_map>
+ #include <utility>
+ #include <variant>
+@@ -48,12 +49,17 @@
+ 
+ constexpr char kDocumentColumnFamily[] = "revkv_documents_v1";
+ constexpr char kOwnerColumnFamily[] = "revkv_owner_ledger_v2";
++constexpr char kFormatGuardKey[] = "\0REVKV_FORMAT_GUARD";
++constexpr char kFormatGuardMagic[] = "RVKVFMT1";
+ constexpr char kOwnerSequenceKey[] = "M:sequence";
+ constexpr char kOwnerRecordPrefix[] = "R:";
+ constexpr char kOutboxRecordPrefix[] = "O:";
+ constexpr char kStateMagic[] = "RVKVDOC1";
+ constexpr char kOperandMagic[] = "RVKVPAT1";
+ constexpr uint16_t kRepresentationVersion = 2;
++constexpr uint16_t kPatchOperandVersion = 3;
++constexpr uint16_t kFormatGuardSchemaVersion = 1;
++constexpr uint16_t kWriterVersion = 3;
+ constexpr uint64_t kMaxDocumentBytes = 256ULL * 1024 * 1024;
+ constexpr uint64_t kMaxLedgerRecordBytes = 32ULL * 1024 * 1024;
+ constexpr uint32_t kMaxPatchCount = 1000000;
+@@ -679,6 +685,35 @@
+   size_t pos_ = 0;
+ };
+ 
++struct FormatGuard {
++  uint16_t schema_version = 0;
++  uint16_t minimum_reader_operand_version = 0;
++  uint16_t writer_version = 0;
++};
++
++std::string EncodeFormatGuard() {
++  std::string encoded(kFormatGuardMagic, sizeof(kFormatGuardMagic) - 1);
++  PutU16(kFormatGuardSchemaVersion, &encoded);
++  PutU16(kPatchOperandVersion, &encoded);
++  PutU16(kWriterVersion, &encoded);
++  return encoded;
++}
++
++bool DecodeFormatGuard(const Slice& encoded, FormatGuard* guard) {
++  BinaryReader reader(encoded);
++  std::string magic;
++  return reader.Bytes(sizeof(kFormatGuardMagic) - 1, &magic) &&
++         magic == std::string(kFormatGuardMagic,
++                              sizeof(kFormatGuardMagic) - 1) &&
++         reader.U16(&guard->schema_version) &&
++         reader.U16(&guard->minimum_reader_operand_version) &&
++         reader.U16(&guard->writer_version) && reader.Done();
++}
++
++bool IsFormatGuardKey(const Slice& key) {
++  return key.compare(Slice(kFormatGuardKey, sizeof(kFormatGuardKey) - 1)) == 0;
++}
++
+ enum class PatchKind : uint8_t { kInsert = 1, kDelete = 2, kReplace = 3 };
+ 
+ struct Patch {
+@@ -767,31 +802,45 @@
+   return !patch->request_id.empty();
+ }
+ 
+-std::string EncodeOperand(const std::vector<Patch>& patches) {
++struct PatchOperand {
++  std::vector<Patch> patches;
++  bool arm_natural_rebase_after_patches = false;
++};
++
++std::string EncodeOperand(const std::vector<Patch>& patches,
++                          bool arm_natural_rebase_after_patches = false) {
+   std::string out(kOperandMagic, sizeof(kOperandMagic) - 1);
+-  PutU16(kRepresentationVersion, &out);
++  PutU16(kPatchOperandVersion, &out);
+   PutU32(static_cast<uint32_t>(patches.size()), &out);
+   for (const Patch& patch : patches) EncodePatch(patch, &out);
++  out.push_back(static_cast<char>(arm_natural_rebase_after_patches ? 1 : 0));
+   return out;
+ }
+ 
+-bool DecodeOperand(const Slice& encoded, std::vector<Patch>* patches) {
++bool DecodeOperand(const Slice& encoded, PatchOperand* operand) {
+   BinaryReader reader(encoded);
+   std::string magic;
+   uint16_t version = 0;
+   uint32_t count = 0;
+   if (!reader.Bytes(sizeof(kOperandMagic) - 1, &magic) ||
+       magic != std::string(kOperandMagic, sizeof(kOperandMagic) - 1) ||
+-      !reader.U16(&version) || (version != 1 && version != 2) ||
++      !reader.U16(&version) ||
++      (version != 1 && version != 2 && version != kPatchOperandVersion) ||
+       !reader.U32(&count) || count > kMaxPatchCount) {
+     return false;
+   }
+-  patches->clear();
+-  patches->reserve(count);
++  operand->patches.clear();
++  operand->patches.reserve(count);
+   for (uint32_t i = 0; i < count; ++i) {
+     Patch patch;
+     if (!DecodePatch(&reader, &patch)) return false;
+-    patches->push_back(std::move(patch));
++    operand->patches.push_back(std::move(patch));
++  }
++  operand->arm_natural_rebase_after_patches = false;
++  if (version == kPatchOperandVersion) {
++    uint8_t flags = 0;
++    if (!reader.U8(&flags) || (flags & ~1) != 0) return false;
++    operand->arm_natural_rebase_after_patches = (flags & 1) != 0;
+   }
+   return reader.Done();
+ }
+@@ -1127,7 +1176,12 @@
+   explicit DocumentMergeOperator(std::shared_ptr<RuntimeState> runtime)
+       : runtime_(std::move(runtime)) {}
+ 
+-  const char* Name() const override { return "RevKVDocumentMergeOperator.v1"; }
++  const char* Name() const override {
++    // This is the backward-decoding family name, not the writer version.
++    // A durable format guard fences older writers before they can access a DB
++    // containing v3 operands; this operator deliberately keeps decoding v1-3.
++    return "RevKVDocumentMergeOperator.v1";
++  }
+ 
+   const RevKVCompactionExtension* GetRevKVCompactionExtension()
+       const override {
+@@ -1142,17 +1196,26 @@
+   bool PartialMergeMulti(const Slice&, const std::deque<Slice>& operands,
+                          std::string* new_value, Logger*) const override {
+     std::vector<Patch> combined;
++    bool arm_natural_rebase_after_patches = false;
+     for (const Slice& operand : operands) {
+-      std::vector<Patch> decoded;
++      PatchOperand decoded;
+       if (!DecodeOperand(operand, &decoded) ||
+-          combined.size() + decoded.size() > kMaxPatchCount) {
++          combined.size() + decoded.patches.size() > kMaxPatchCount) {
+         return false;
+       }
++      if (!decoded.patches.empty()) {
++        // ApplyPatch invalidates an older frozen source.  Only an intent
++        // carried by the newest mutating operand can survive partial merge.
++        arm_natural_rebase_after_patches =
++            decoded.arm_natural_rebase_after_patches;
++      } else if (decoded.arm_natural_rebase_after_patches) {
++        arm_natural_rebase_after_patches = true;
++      }
+       combined.insert(combined.end(),
+-                      std::make_move_iterator(decoded.begin()),
+-                      std::make_move_iterator(decoded.end()));
++                      std::make_move_iterator(decoded.patches.begin()),
++                      std::make_move_iterator(decoded.patches.end()));
+     }
+-    *new_value = EncodeOperand(combined);
++    *new_value = EncodeOperand(combined, arm_natural_rebase_after_patches);
+     return true;
+   }
+ 
+@@ -1399,12 +1462,12 @@
+       return false;
+     }
+     for (const Slice& operand : merge_in.operand_list) {
+-      std::vector<Patch> patches;
+-      if (!DecodeOperand(operand, &patches)) {
++      PatchOperand decoded;
++      if (!DecodeOperand(operand, &decoded)) {
+         merge_out->op_failure_scope = OpFailureScope::kMustMerge;
+         return false;
+       }
+-      for (const Patch& patch : patches) {
++      for (const Patch& patch : decoded.patches) {
+         std::string message;
+         ApplyResult result = ApplyPatch(patch, &state, &message);
+         if (result == ApplyResult::kConflict ||
+@@ -1413,6 +1476,13 @@
+           return false;
+         }
+       }
++      if (decoded.arm_natural_rebase_after_patches) {
++        state.natural_rebase_intent = true;
++        state.natural_rebase_source.epoch = state.epoch;
++        state.natural_rebase_source.generation = state.generation;
++        state.natural_rebase_source.revision = state.revision;
++        state.natural_rebase_source.hash = state.latest_hash;
++      }
+     }
+     merge_out->new_value = EncodeState(state);
+     if (decoded_result != nullptr) *decoded_result = std::move(state);
+@@ -1734,12 +1804,21 @@
+     std::unique_ptr<DocumentEngine> engine(new DocumentEngine(
+         path, db, handles[0], handles[1], handles[2], std::move(runtime),
+         std::move(merge_operator)));
++    NativeResult guard = engine->EnsureFormatGuard();
++    if (guard.status != REVKV_NATIVE_OK) return guard;
+     NativeResult recovery = engine->RecoverAllPublications();
+     if (recovery.status != REVKV_NATIVE_OK) return recovery;
+     *result = std::move(engine);
+     return Ok("{\"column_family\":\"revkv_documents_v1\",\"database_id\":" +
+               JsonEscape(database_id) + ",\"database_path\":" + JsonEscape(path) +
+-              ",\"opened\":true,\"owner_column_family\":\"revkv_owner_ledger_v2\","
++              ",\"format_guard\":{\"forward_only\":true,"
++              "\"minimum_reader_operand_version\":" +
++              std::to_string(kPatchOperandVersion) +
++              ",\"schema_version\":" +
++              std::to_string(kFormatGuardSchemaVersion) +
++              ",\"writer_version\":" + std::to_string(kWriterVersion) +
++              "},\"opened\":true,\"owner_column_family\":"
++              "\"revkv_owner_ledger_v2\","
+               "\"schema\":\"revkv.native.open-result.v1\"}");
+   }
+ 
+@@ -1774,11 +1853,13 @@
+       return Error(REVKV_NATIVE_INVALID_ARGUMENT, "EMPTY_REQUEST_ID",
+                    "request_id must be non-empty");
+     }
++    std::unique_lock<std::mutex> lock(write_mutex_);
+     std::unique_lock<std::shared_mutex> gate(runtime_->representation_gate);
+     result = RejectActiveInferenceLease();
+     if (result.status != REVKV_NATIVE_OK) return result;
+-    std::lock_guard<std::mutex> lock(write_mutex_);
+     const std::string key = DocumentKey(tenant, document);
++    result = RecoverPublicationLocked(key);
++    if (result.status != REVKV_NATIVE_OK) return result;
+     DocumentState prior;
+     bool found = false;
+     result = LoadRaw(key, &prior, &found);
+@@ -1868,6 +1949,10 @@
+     if (result.status != REVKV_NATIVE_OK) return result;
+     result = request.OptionalUint("expected_generation", &patch.expected_generation);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    bool arm_natural_rebase_after_patch = false;
++    result = request.OptionalBool("arm_natural_rebase_after_patch", false,
++                                  &arm_natural_rebase_after_patch);
++    if (result.status != REVKV_NATIVE_OK) return result;
+     std::optional<std::string> expected_hash;
+     result = request.OptionalString("expected_content_sha256", &expected_hash);
+     if (result.status != REVKV_NATIVE_OK) return result;
+@@ -1887,11 +1972,13 @@
+       patch.kind = PatchKind::kReplace;
+     }
+ 
++    std::unique_lock<std::mutex> lock(write_mutex_);
+     std::unique_lock<std::shared_mutex> gate(runtime_->representation_gate);
+     result = RejectActiveInferenceLease();
+     if (result.status != REVKV_NATIVE_OK) return result;
+-    std::lock_guard<std::mutex> lock(write_mutex_);
+     const std::string key = DocumentKey(tenant, document);
++    result = RecoverPublicationLocked(key);
++    if (result.status != REVKV_NATIVE_OK) return result;
+     DocumentState state;
+     bool found = false;
+     result = LoadRaw(key, &state, &found);
+@@ -1914,10 +2001,19 @@
+     if (applied == ApplyResult::kCorruption) {
+       return Error(REVKV_NATIVE_CORRUPTION, "DOCUMENT_CORRUPTION", message);
+     }
++    if (arm_natural_rebase_after_patch) {
++      state.natural_rebase_intent = true;
++      state.natural_rebase_source.epoch = state.epoch;
++      state.natural_rebase_source.generation = state.generation;
++      state.natural_rebase_source.revision = state.revision;
++      state.natural_rebase_source.hash = state.latest_hash;
++    }
+     const std::string outbox_id =
+         MutationOutboxId(key, "patch", patch.request_id, state);
+     WriteBatch batch;
+-    batch.Merge(document_cf_, key, EncodeOperand(std::vector<Patch>{patch}));
++    batch.Merge(document_cf_, key,
++                EncodeOperand(std::vector<Patch>{patch},
++                              arm_natural_rebase_after_patch));
+     result = AppendMutationOutbox(
+         &batch, outbox_id,
+         MutationOutboxJson(outbox_id, "patch", tenant, document,
+@@ -1934,6 +2030,9 @@
+     }
+     AddTrace(runtime_, "{\"event\":\"MERGE\",\"key_base64\":" +
+                            JsonEscape(Base64Encode(key)) +
++                           ",\"natural_rebase_armed\":" +
++                           std::string(arm_natural_rebase_after_patch ? "true"
++                                                                     : "false") +
+                            ",\"revision\":" +
+                            std::to_string(state.revision) + "}");
+     return Ok(MutationJson("patch", tenant, document, state, false));
+@@ -1944,10 +2043,15 @@
+     std::string document;
+     NativeResult result = RequireIdentity(request, &tenant, &document);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    const std::string key = DocumentKey(tenant, document);
++    std::unique_lock<std::mutex> write_lock(write_mutex_);
+     std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    result = RecoverPublicationLocked(key);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    write_lock.unlock();
+     DocumentState state;
+     bool found = false;
+-    result = LoadRaw(DocumentKey(tenant, document), &state, &found);
++    result = LoadRaw(key, &state, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     if (!found || state.deleted) {
+       return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
+@@ -1966,7 +2070,12 @@
+     std::string document;
+     NativeResult result = RequireIdentity(request, &tenant, &document);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    const std::string key = DocumentKey(tenant, document);
++    std::unique_lock<std::mutex> write_lock(write_mutex_);
+     std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    result = RecoverPublicationLocked(key);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    write_lock.unlock();
+     runtime_->pins.fetch_add(1, std::memory_order_acq_rel);
+     struct PinGuard {
+       std::shared_ptr<RuntimeState> runtime;
+@@ -1974,7 +2083,7 @@
+     } pin{runtime_};
+     DocumentState state;
+     bool found = false;
+-    result = LoadRaw(DocumentKey(tenant, document), &state, &found);
++    result = LoadRaw(key, &state, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     if (!found || state.deleted) {
+       return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
+@@ -1993,10 +2102,15 @@
+     std::string document;
+     NativeResult result = RequireIdentity(request, &tenant, &document);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    const std::string key = DocumentKey(tenant, document);
++    std::unique_lock<std::mutex> write_lock(write_mutex_);
+     std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    result = RecoverPublicationLocked(key);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    write_lock.unlock();
+     DocumentState state;
+     bool found = false;
+-    result = LoadRaw(DocumentKey(tenant, document), &state, &found);
++    result = LoadRaw(key, &state, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     if (!found || state.deleted) {
+       return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
+@@ -2082,11 +2196,13 @@
+                    "expected_content_sha256 must be lowercase hex");
+     }
+ 
++    std::unique_lock<std::mutex> lock(write_mutex_);
+     std::unique_lock<std::shared_mutex> gate(runtime_->representation_gate);
+     result = RejectActiveInferenceLease();
+     if (result.status != REVKV_NATIVE_OK) return result;
+-    std::lock_guard<std::mutex> lock(write_mutex_);
+     const std::string key = DocumentKey(tenant, document);
++    result = RecoverPublicationLocked(key);
++    if (result.status != REVKV_NATIVE_OK) return result;
+     DocumentState state;
+     bool found = false;
+     result = LoadRaw(key, &state, &found);
+@@ -2177,11 +2293,13 @@
+       return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_SHA256",
+                    "expected_content_sha256 must be lowercase hex");
+     }
++    std::unique_lock<std::mutex> lock(write_mutex_);
+     std::unique_lock<std::shared_mutex> gate(runtime_->representation_gate);
+     result = RejectActiveInferenceLease();
+     if (result.status != REVKV_NATIVE_OK) return result;
+-    std::lock_guard<std::mutex> lock(write_mutex_);
+     const std::string key = DocumentKey(tenant, document);
++    result = RecoverPublicationLocked(key);
++    if (result.status != REVKV_NATIVE_OK) return result;
+     DocumentState state;
+     bool found = false;
+     result = LoadRaw(key, &state, &found);
+@@ -2302,6 +2420,10 @@
+       }
+     }
+ 
++    // Global order: any path that needs both locks takes write_mutex_ first.
++    // Compact keeps write_mutex_ while it waits for its RocksDB job, so a
++    // reader must never hold representation_gate while waiting for this lock.
++    std::unique_lock<std::mutex> lock(write_mutex_);
+     std::unique_lock<std::shared_mutex> arm_gate(
+         runtime_->representation_gate, std::defer_lock);
+     if (integrated) {
+@@ -2309,7 +2431,6 @@
+       result = RejectActiveInferenceLease();
+       if (result.status != REVKV_NATIVE_OK) return result;
+     }
+-    std::lock_guard<std::mutex> lock(write_mutex_);
+     std::shared_ptr<CompactionCallState> call;
+     Status status;
+     if (integrated) {
+@@ -2366,16 +2487,25 @@
+                    "}");
+       call = std::make_shared<CompactionCallState>(*target_key, source);
+     }
+-    if (arm_gate.owns_lock()) arm_gate.unlock();
+     uint64_t jobs_before = 0;
+     uint64_t published_before = 0;
+     {
++      // Publish the attribution window while the representation gate still
++      // excludes CompactionJob::Begin.  Begin holds mode_mutex only around a
++      // non-blocking gate try, so this order cannot form a wait cycle.
+       std::lock_guard<std::mutex> mode_lock(runtime_->compaction_mode_mutex);
+       std::lock_guard<std::mutex> trace_lock(runtime_->trace.mutex);
+       jobs_before = runtime_->trace.jobs_seen_lifetime;
+       published_before = runtime_->trace.published_lifetime;
+       runtime_->integrated_call = call;
+     }
++    if (arm_gate.owns_lock()) arm_gate.unlock();
++    const char* pause_after_gate_unlock = std::getenv(
++        "REVKV_NATIVE_TEST_ONLY_PAUSE_AFTER_COMPACT_GATE_UNLOCK");
++    if (integrated && pause_after_gate_unlock != nullptr &&
++        std::strcmp(pause_after_gate_unlock, "1") == 0) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(500));
++    }
+ 
+     FlushOptions flush_options;
+     flush_options.wait = true;
+@@ -2577,6 +2707,21 @@
+   }
+ 
+   NativeResult LedgerSnapshot() {
++    // A natural CompactionJob publishes the new representation atomically in
++    // its SST/manifest job.  The owner ledger lives in a separate column
++    // family, so acknowledge any installed publications before taking the
++    // ledger snapshot.  Take write_mutex_ before the shared representation
++    // gate: Compact can hold write_mutex_ while a RocksDB job needs the
++    // exclusive gate, so the inverse order would form a three-party cycle.
++    std::unique_lock<std::mutex> write_lock(write_mutex_);
++    std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    NativeResult recovery = RecoverAllPublicationsLocked();
++    if (recovery.status != REVKV_NATIVE_OK) return recovery;
++    // Keep the shared gate through RocksDB snapshot acquisition/iteration so
++    // the ledger's linearization point cannot fall after an unacknowledged
++    // natural install.  Releasing write_mutex_ first prevents lock inversion:
++    // Compact may wait for this gate, but this reader no longer waits for it.
++    write_lock.unlock();
+     const ROCKSDB_NAMESPACE::Snapshot* snapshot = db_->GetSnapshot();
+     if (snapshot == nullptr) {
+       return Error(REVKV_NATIVE_INTERNAL, "SNAPSHOT_FAILED",
+@@ -2747,6 +2892,61 @@
+         runtime_(std::move(runtime)),
+         merge_operator_(std::move(merge_operator)) {}
+ 
++  NativeResult EnsureFormatGuard() {
++    const std::string key(kFormatGuardKey, sizeof(kFormatGuardKey) - 1);
++    std::string encoded;
++    Status status = db_->Get(ReadOptions(), document_cf_, key, &encoded);
++    bool publish_current = status.IsNotFound();
++    if (!publish_current && !status.ok()) {
++      return StatusError(status, "format guard read");
++    }
++    if (!publish_current) {
++      FormatGuard guard;
++      if (!DecodeFormatGuard(Slice(encoded), &guard)) {
++        return Error(REVKV_NATIVE_CORRUPTION, "FORMAT_GUARD_CORRUPTION",
++                     "native document format guard is malformed");
++      }
++      if (guard.schema_version > kFormatGuardSchemaVersion ||
++          guard.minimum_reader_operand_version > kPatchOperandVersion ||
++          guard.writer_version > kWriterVersion) {
++        return Error(
++            REVKV_NATIVE_UNSUPPORTED, "FORWARD_FORMAT_UNSUPPORTED",
++            "database requires a newer RevKV native reader/writer",
++            "{\"current_reader_operand_version\":" +
++                std::to_string(kPatchOperandVersion) +
++                ",\"current_writer_version\":" +
++                std::to_string(kWriterVersion) +
++                ",\"required_reader_operand_version\":" +
++                std::to_string(guard.minimum_reader_operand_version) +
++                ",\"required_writer_version\":" +
++                std::to_string(guard.writer_version) + "}");
++      }
++      if (guard.schema_version != kFormatGuardSchemaVersion ||
++          guard.minimum_reader_operand_version == 0 ||
++          guard.writer_version == 0 ||
++          guard.minimum_reader_operand_version > guard.writer_version) {
++        return Error(REVKV_NATIVE_CORRUPTION, "FORMAT_GUARD_CORRUPTION",
++                     "native document format guard has invalid versions");
++      }
++      publish_current =
++          guard.minimum_reader_operand_version < kPatchOperandVersion ||
++          guard.writer_version < kWriterVersion;
++    }
++    if (publish_current) {
++      WriteOptions options;
++      options.sync = true;
++      status = db_->Put(options, document_cf_, key, EncodeFormatGuard());
++      if (!status.ok()) return StatusError(status, "format guard publish");
++    }
++    return Ok("{\"forward_only\":true,"
++              "\"minimum_reader_operand_version\":" +
++              std::to_string(kPatchOperandVersion) +
++              ",\"schema_version\":" +
++              std::to_string(kFormatGuardSchemaVersion) +
++              ",\"writer_version\":" + std::to_string(kWriterVersion) +
++              "}");
++  }
++
+   NativeResult AppendMutationOutbox(WriteBatch* batch,
+                                     const std::string& outbox_id,
+                                     const std::string& outbox_json) {
+@@ -2822,12 +3022,12 @@
+     return Ok("{}");
+   }
+ 
+-  NativeResult RecoverAllPublications() {
+-    std::lock_guard<std::mutex> lock(write_mutex_);
++  NativeResult RecoverAllPublicationsLocked() {
+     ReadOptions options;
+     std::unique_ptr<Iterator> iterator(db_->NewIterator(options, document_cf_));
+     std::vector<std::string> pending;
+     for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
++      if (IsFormatGuardKey(iterator->key())) continue;
+       DocumentState state;
+       if (!DecodeState(iterator->value(), &state)) {
+         return Error(REVKV_NATIVE_CORRUPTION, "DOCUMENT_CORRUPTION",
+@@ -2849,6 +3049,12 @@
+     return Ok("{\"recovered\":" + std::to_string(pending.size()) + "}");
+   }
+ 
++  NativeResult RecoverAllPublications() {
++    std::unique_lock<std::mutex> lock(write_mutex_);
++    std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    return RecoverAllPublicationsLocked();
++  }
++
+   NativeResult LoadRaw(const std::string& key, DocumentState* state,
+                        bool* found) {
+     std::string encoded;

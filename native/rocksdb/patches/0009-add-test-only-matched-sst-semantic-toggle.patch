@@ -1,0 +1,131 @@
+From: RocksKV EC5 <rocks-kv@example.invalid>
+Date: Thu, 6 Nov 2026 00:00:00 +0800
+Subject: [PATCH] revkv: add test-only matched SST semantic toggle
+
+Keep production behavior unchanged while allowing the EC5 matched-SST
+diagnostic to clone one armed checkpoint, replay identical foreground writes,
+and suppress only the semantic rewrite in the KEEP arm.  The environment
+switch is sampled once at handle open, never persisted, and disclosed in both
+the open result and trace identity.  Trace the picked input files' sequence
+bounds so the two arms can prove equivalent CompactionJob input.
+---
+ db/compaction/compaction_job.cc            | 11 +++++++++++
+ include/rocksdb/revkv_compaction.h         |  2 ++
+ utilities/revkv_document/revkv_document.cc | 30 ++++++++++++++++++++++++++++--
+ 3 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/include/rocksdb/revkv_compaction.h b/include/rocksdb/revkv_compaction.h
+--- a/include/rocksdb/revkv_compaction.h
++++ b/include/rocksdb/revkv_compaction.h
+@@ -33,6 +33,8 @@ struct RevKVCompactionRequest {
+   bool no_snapshots = false;
+   uint64_t input_files = 0;
+   uint64_t input_bytes = 0;
++  uint64_t input_smallest_seqno = 0;
++  uint64_t input_largest_seqno = 0;
+   std::vector<uint64_t> input_file_numbers;
+   std::string smallest_user_key;
+   std::string largest_user_key;
+diff --git a/db/compaction/compaction_job.cc b/db/compaction/compaction_job.cc
+--- a/db/compaction/compaction_job.cc
++++ b/db/compaction/compaction_job.cc
+@@ -697,9 +697,20 @@ Status CompactionJob::Run() {
+     request.input_bytes = job_stats_->total_input_bytes;
+     request.smallest_user_key = compaction->GetSmallestUserKey().ToString();
+     request.largest_user_key = compaction->GetLargestUserKey().ToString();
++    bool first_input_file = true;
+     for (const CompactionInputFiles& level : *compaction->inputs()) {
+       for (const FileMetaData* file : level.files) {
+         request.input_file_numbers.push_back(file->fd.GetNumber());
++        if (first_input_file) {
++          request.input_smallest_seqno = file->fd.smallest_seqno;
++          request.input_largest_seqno = file->fd.largest_seqno;
++          first_input_file = false;
++        } else {
++          request.input_smallest_seqno =
++              std::min(request.input_smallest_seqno, file->fd.smallest_seqno);
++          request.input_largest_seqno =
++              std::max(request.input_largest_seqno, file->fd.largest_seqno);
++        }
+       }
+     }
+     revkv_compaction_context_ =
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -1606,6 +1606,11 @@ struct RuntimeState {
+ struct RuntimeState {
+   mutable std::shared_mutex representation_gate;
+   std::atomic<uint64_t> pins{0};
++  // EC5 diagnostic control.  This is sampled once when a native handle opens
++  // and never persisted in RocksDB.  Production/default handles leave it
++  // false; the matched-SST runner uses it to keep the exact same armed LSM and
++  // CompactionJob pick while suppressing only the semantic rewrite.
++  bool test_only_disable_natural_rebase = false;
+   mutable std::mutex inference_lease_mutex;
+   std::unordered_map<uint64_t, StateIdentity> inference_leases;
+   uint64_t next_inference_lease_id = 1;
+@@ -1683,7 +1688,11 @@ std::string CompactionInputPrefixJson(const RevKVCompactionRequest& request) {
+   return "\"input_bytes\":" + std::to_string(request.input_bytes) +
+          ",\"input_file_numbers\":" + input_file_numbers +
+          ",\"input_files\":" + std::to_string(request.input_files) +
+-         ",\"input_level\":" + std::to_string(request.input_level);
++         ",\"input_largest_seqno\":" +
++         std::to_string(request.input_largest_seqno) +
++         ",\"input_level\":" + std::to_string(request.input_level) +
++         ",\"input_smallest_seqno\":" +
++         std::to_string(request.input_smallest_seqno);
+ }
+ 
+ class DocumentMergeOperator final : public MergeOperator,
+@@ -1833,6 +1842,11 @@ class DocumentMergeOperator final : public MergeOperator,
+     }
+     DocumentState merged;
+     if (!MergeState(merge_in, merge_out, &merged)) return false;
++    if (runtime_->test_only_disable_natural_rebase &&
++        merged.natural_rebase_intent) {
++      Keep(context, merge_in.key, "TEST_ONLY_SEMANTIC_REBASE_DISABLED");
++      return true;
++    }
+     if (!merged.natural_rebase_intent) {
+       Keep(context, merge_in.key, "POLICY_KEEP");
+       return true;
+@@ -2490,6 +2504,12 @@ class DocumentEngine {
+   static NativeResult Open(const std::string& path, bool create_if_missing,
+                            std::unique_ptr<DocumentEngine>* result) {
+     auto runtime = std::make_shared<RuntimeState>();
++    const char* disable_natural_environment =
++        std::getenv("ROCKSKV_NATIVE_TEST_ONLY_DISABLE_NATURAL_REBASE");
++    const bool disable_natural_rebase =
++        disable_natural_environment != nullptr &&
++        std::strcmp(disable_natural_environment, "1") == 0;
++    runtime->test_only_disable_natural_rebase = disable_natural_rebase;
+     auto merge_operator = std::make_shared<DocumentMergeOperator>(runtime);
+ 
+     DBOptions db_options;
+@@ -2548,6 +2568,9 @@ class DocumentEngine {
+     *result = std::move(engine);
+     return Ok("{\"column_family\":\"revkv_documents_v1\",\"database_id\":" +
+               JsonEscape(database_id) + ",\"database_path\":" + JsonEscape(path) +
++              ",\"diagnostic_runtime\":{\"semantic_rebase_disabled\":" +
++              std::string(disable_natural_rebase ? "true" : "false") +
++              ",\"source\":\"OPEN_ENVIRONMENT\",\"test_only\":true}" +
+               ",\"format_guard\":{\"forward_only\":true,"
+               "\"minimum_reader_operand_version\":" +
+               std::to_string(kPatchOperandVersion) +
+@@ -3900,7 +3923,12 @@ class DocumentEngine {
+         ",\"dbimpl_read_calls\":" +
+         std::to_string(trace.dbimpl_read_calls) +
+         ",\"dbimpl_write_calls\":" +
+-        std::to_string(trace.dbimpl_write_calls) + ",\"events\":" + events +
++        std::to_string(trace.dbimpl_write_calls) +
++        ",\"diagnostic_runtime\":{\"semantic_rebase_disabled\":" +
++        std::string(runtime_->test_only_disable_natural_rebase ? "true"
++                                                               : "false") +
++        ",\"source\":\"OPEN_ENVIRONMENT\",\"test_only\":true}" +
++        ",\"events\":" + events +
+         ",\"failed\":" + std::to_string(trace.failed) +
+         ",\"jobs_seen\":" + std::to_string(trace.jobs_seen) +
+         ",\"keeps\":" + std::to_string(trace.keeps) +
+-- 
+2.43.0

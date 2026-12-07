@@ -1,0 +1,78 @@
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -4406,6 +4406,19 @@
+     NativeResult result =
+         request.OptionalBool("integrated", false, &integrated);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    bool arm_only = false;
++    result = request.OptionalBool("arm_only", false, &arm_only);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    std::optional<std::string> qualified_plan_hash;
++    result = request.OptionalString("qualified_plan_sha256", &qualified_plan_hash);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    Hash parsed_plan_hash{};
++    if ((arm_only && (!integrated || !qualified_plan_hash.has_value() ||
++                     !ParseHashHex(*qualified_plan_hash, &parsed_plan_hash))) ||
++        (!arm_only && qualified_plan_hash.has_value())) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_SOURCE_BOUND_PLAN",
++                   "arm_only requires integrated and a qualified plan SHA256");
++    }
+ 
+     std::optional<std::string> tenant;
+     std::optional<std::string> document;
+@@ -4535,7 +4548,27 @@
+       WriteOptions write_options;
+       write_options.sync = true;
+       WriteBatch arm_batch;
+-      arm_batch.Put(document_cf_, *target_key, EncodeState(current));
++      if (arm_only) {
++        // An operand preserves the existing source chain and makes the key
++        // eligible for the real MergeHelper path when ordinary writes later
++        // cause an SST job. It neither changes the business Revision nor
++        // flushes/starts a job; a later Patch invalidates this intent.
++        arm_batch.Merge(document_cf_, *target_key,
++                        EncodeOperand(std::vector<Patch>{}, true));
++      } else {
++        arm_batch.Put(document_cf_, *target_key, EncodeState(current));
++      }
++      if (arm_only) {
++        // Same durable batch as the source-bound intent. The existing source
++        // CAS, Patch invalidation, snapshot/pin gates and VersionEdit install
++        // remain authoritative. No Python, network, GPU or timing forecast is
++        // consulted by FullMergeForCompaction.
++        const std::string plan_key = "maintenance_plan:" +
++            HashHex(Sha256(*target_key)) + ":" + *qualified_plan_hash;
++        arm_batch.Put(owner_cf_, plan_key,
++            "{\"plan_sha256\":" + JsonEscape(*qualified_plan_hash) +
++            ",\"source\":" + StateIdentityJson(IdentityOf(current), false) + "}");
++      }
+       status = db_->Write(write_options, &arm_batch);
+       if (!status.ok()) return StatusError(status, "arm natural rebase");
+       IncrementWrite();
+@@ -4547,6 +4580,18 @@
+                    ",\"revision\":" + std::to_string(current.revision) +
+                    "}");
+       call = std::make_shared<CompactionCallState>(*target_key, source);
++      if (arm_only) {
++        AddTrace(runtime_, "{\"event\":\"QUALIFIED_PLAN_ARMED\",\"key_base64\":" +
++            JsonEscape(Base64Encode(*target_key)) + ",\"plan_sha256\":" +
++            JsonEscape(*qualified_plan_hash) + ",\"source\":" +
++            StateIdentityJson(IdentityOf(current), false) + "}");
++        // Intentionally no Flush, CompactRange or WaitForCompact.
++        // A later actual automatic Job must select this exact source itself.
++        return Ok("{\"generation_changed\":false,\"plan_sha256\":" +
++            JsonEscape(*qualified_plan_hash) + ",\"source\":" +
++            StateIdentityJson(IdentityOf(current), false) +
++            ",\"status\":\"ARMED_NOT_EXECUTED\",\"triggered_job\":false}");
++      }
+     }
+     uint64_t jobs_before = 0;
+     uint64_t published_before = 0;
+@@ -5591,6 +5636,7 @@
+         "\"patch_sha256\":\"" REVKV_NATIVE_PATCH_SHA256
+         "\",\"python_fallback\":false,"
+         "\"schema\":\"revkv.native.build-identity.v1\","
++        "\"source_bound_arm_only\":true,"
+         "\"upstream_sha\":\"410c5623195ecbe4699b9b5a5f622c7325cec6fe\"}");
+   });
+ }

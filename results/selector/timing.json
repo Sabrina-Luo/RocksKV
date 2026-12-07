@@ -1,0 +1,7 @@
+{
+  "caveat": "Reported selector_cpu_ns excludes prior source binding, Native projection, selected preview and Owner work; not pure complete selection.",
+  "core_mean_us": 39.30675,
+  "legacy_csv_column": "complete_selection_ms IS_REPORTED_INNER_TIMER_NOT_COMPLETE_FRONTEND",
+  "logic_mean_ms": 3.7763368214285715,
+  "selector_mean_native_preinfer_ms": 67.353792125
+}

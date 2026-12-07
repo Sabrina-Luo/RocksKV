@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000011 Mon Sep 17 00:00:00 2001
+From: RocksKV Engineering <rocks-kv@example.invalid>
+Date: Mon, 9 Nov 2026 21:00:00 +0800
+Subject: [PATCH] revkv: add verified coalesced folded fallback
+
+Keep LATEST_BLOCKS conservative when a Patch crosses the immutable paragraph
+map, but do not make Folded V2 inherit that unrelated eligibility failure. A
+Folded view can describe the current effective Base-to-latest change as one
+UTF-8-safe coalesced interval and verify it against the native latest hash.
+
+The fallback deliberately retains unchanged bytes between the first and last
+effective change. This can cost more prompt/KV space than the block overlay,
+so expose its derivation instead of pretending it is the fine-grained path.
+The immutable Base identity and ordered Patch history remain unchanged, and
+LATEST_BLOCKS continues to fail closed.
+---
+ utilities/revkv_document/revkv_document.cc | 55 ++++++++++++++++++-----
+ 1 file changed, 47 insertions(+), 8 deletions(-)
+
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -2672,61 +2672,112 @@ void CommonUtf8Edges(const std::string& base, const std::string& current,
+   }
+ }
+ 
++bool BuildCoalescedFoldedUpdate(const DocumentState& state,
++                                const ReadProjection& projection,
++                                std::vector<FoldedUpdate>* updates) {
++  if (state.base == projection.latest) return true;
++  size_t prefix = 0;
++  size_t suffix = 0;
++  CommonUtf8Edges(state.base, projection.latest, &prefix, &suffix);
++  const size_t base_changed = state.base.size() - prefix - suffix;
++  const size_t current_changed = projection.latest.size() - prefix - suffix;
++
++  FoldedUpdate update;
++  update.base_start = prefix;
++  update.base_end = state.base.size() - suffix;
++  update.expected_base = state.base.substr(prefix, base_changed);
++  update.current = projection.latest.substr(prefix, current_changed);
++  const size_t changed_total = base_changed + current_changed;
++  // CommonUtf8Edges already removed the unchanged edges, so comparing the
++  // changed bytes with the remaining span would always classify a tiny edit
++  // as a paragraph.  Preserve bounded field context for small coalesced edits
++  // and reserve PARAGRAPH for genuinely large replacements.
++  const bool paragraph = changed_total > 2048;
++  update.granularity = paragraph
++                           ? "PARAGRAPH"
++                           : (changed_total <= 512 ? "EXACT_WITH_CONTEXT"
++                                                   : "EXACT_FRAGMENT");
++  if (update.granularity == "EXACT_WITH_CONTEXT") {
++    const size_t before_start =
++        Utf8Ceil(state.base, prefix > 96 ? prefix - 96 : 0);
++    const size_t after_start = state.base.size() - suffix;
++    const size_t after_end = Utf8Floor(
++        state.base,
++        std::min(state.base.size(), after_start + static_cast<size_t>(96)));
++    update.context_before =
++        state.base.substr(before_start, prefix - before_start);
++    update.context_after =
++        state.base.substr(after_start, after_end - after_start);
++  }
++  update.effective_revision = state.revision;
++  update.block_id = ProjectionBlockId(state, projection.blocks.size(),
++                                      update.base_start, update.base_end);
++  updates->push_back(std::move(update));
++  return true;
++}
++
+ bool BuildFoldedUpdates(const DocumentState& state,
+                         const ReadProjection& projection,
+                         std::vector<FoldedUpdate>* updates,
+                         std::string* reconstructed) {
+   updates->clear();
+   reconstructed->clear();
+-  if (!projection.overlay_supported) return false;
+-  for (const ProjectionBlock& block : projection.blocks) {
+-    if (!block.affected) continue;
+-    const std::string base = state.base.substr(
+-        block.base_start, block.base_end - block.base_start);
+-    const std::string current = projection.latest.substr(
+-        block.current_start, block.current_end - block.current_start);
+-    if (base == current) continue;
+-    size_t prefix = 0;
+-    size_t suffix = 0;
+-    CommonUtf8Edges(base, current, &prefix, &suffix);
+-    const size_t base_changed = base.size() - prefix - suffix;
+-    const size_t current_changed = current.size() - prefix - suffix;
+-    FoldedUpdate update;
+-    const size_t changed_total = base_changed + current_changed;
+-    const size_t block_total = base.size() + current.size();
+-    const bool paragraph = changed_total > 2048 ||
+-                           (block_total != 0 && changed_total * 5 > block_total * 3);
+-    if (paragraph) {
+-      update.base_start = block.base_start;
+-      update.base_end = block.base_end;
+-      update.expected_base = base;
+-      update.current = current;
+-      update.granularity = "PARAGRAPH";
+-    } else {
+-      update.base_start = block.base_start + prefix;
+-      update.base_end = block.base_end - suffix;
+-      update.expected_base = base.substr(prefix, base_changed);
+-      update.current = current.substr(prefix, current_changed);
+-      // A medium-sized folded span can combine several nearby effective
+-      // changes while starting in the middle of a semantic field (for
+-      // example the unchanged "3." prefix of a firmware version).  Keep a
+-      // bounded UTF-8-safe label context for these spans; otherwise the byte
+-      // oracle is correct but the model-facing update can be semantically
+-      // anonymous.  Larger fragments still avoid copying broad context.
+-      update.granularity = changed_total <= 512 ? "EXACT_WITH_CONTEXT"
+-                                                : "EXACT_FRAGMENT";
+-      if (update.granularity == "EXACT_WITH_CONTEXT") {
+-        const size_t before_start = Utf8Ceil(base, prefix > 96 ? prefix - 96 : 0);
+-        const size_t after_start = base.size() - suffix;
+-        const size_t after_end = Utf8Floor(
+-            base, std::min(base.size(), after_start + static_cast<size_t>(96)));
+-        update.context_before = base.substr(before_start, prefix - before_start);
+-        update.context_after = base.substr(after_start, after_end - after_start);
++  if (!projection.overlay_supported) {
++    if (!BuildCoalescedFoldedUpdate(state, projection, updates)) return false;
++  } else {
++    for (const ProjectionBlock& block : projection.blocks) {
++      if (!block.affected) continue;
++      const std::string base = state.base.substr(
++          block.base_start, block.base_end - block.base_start);
++      const std::string current = projection.latest.substr(
++          block.current_start, block.current_end - block.current_start);
++      if (base == current) continue;
++      size_t prefix = 0;
++      size_t suffix = 0;
++      CommonUtf8Edges(base, current, &prefix, &suffix);
++      const size_t base_changed = base.size() - prefix - suffix;
++      const size_t current_changed = current.size() - prefix - suffix;
++      FoldedUpdate update;
++      const size_t changed_total = base_changed + current_changed;
++      const size_t block_total = base.size() + current.size();
++      const bool paragraph = changed_total > 2048 ||
++                             (block_total != 0 && changed_total * 5 > block_total * 3);
++      if (paragraph) {
++        update.base_start = block.base_start;
++        update.base_end = block.base_end;
++        update.expected_base = base;
++        update.current = current;
++        update.granularity = "PARAGRAPH";
++      } else {
++        update.base_start = block.base_start + prefix;
++        update.base_end = block.base_end - suffix;
++        update.expected_base = base.substr(prefix, base_changed);
++        update.current = current.substr(prefix, current_changed);
++        // A medium-sized folded span can combine several nearby effective
++        // changes while starting in the middle of a semantic field (for
++        // example the unchanged "3." prefix of a firmware version).  Keep a
++        // bounded UTF-8-safe label context for these spans; otherwise the byte
++        // oracle is correct but the model-facing update can be semantically
++        // anonymous.  Larger fragments still avoid copying broad context.
++        update.granularity = changed_total <= 512 ? "EXACT_WITH_CONTEXT"
++                                                  : "EXACT_FRAGMENT";
++        if (update.granularity == "EXACT_WITH_CONTEXT") {
++          const size_t before_start =
++              Utf8Ceil(base, prefix > 96 ? prefix - 96 : 0);
++          const size_t after_start = base.size() - suffix;
++          const size_t after_end = Utf8Floor(
++              base,
++              std::min(base.size(), after_start + static_cast<size_t>(96)));
++          update.context_before =
++              base.substr(before_start, prefix - before_start);
++          update.context_after =
++              base.substr(after_start, after_end - after_start);
++        }
+       }
++      update.effective_revision = block.latest_revision;
++      update.block_id = block.block_id;
++      updates->push_back(std::move(update));
+     }
+-    update.effective_revision = block.latest_revision;
+-    update.block_id = block.block_id;
+-    updates->push_back(std::move(update));
+   }
+   size_t cursor = 0;
+   for (const FoldedUpdate& update : *updates) {
+@@ -2804,8 +2853,10 @@ std::string FoldedV2Json(const DocumentState& state,
+          "\"representation_kind\":\"FOLDED_UPDATES_V2\","
+          "\"status\":\"SUPPORTED\","
+-         "\"summary\":{\"effective_update_count\":" +
+-         std::to_string(updates.size()) + ",\"folded_bytes\":" +
+-         std::to_string(folded_bytes) + "}}";
++         "\"summary\":{\"derivation\":" +
++         JsonEscape(projection.overlay_supported ? "BLOCK_OVERLAY"
++                                                 : "COALESCED_BASE_DIFF") +
++         ",\"effective_update_count\":" + std::to_string(updates.size()) +
++         ",\"folded_bytes\":" + std::to_string(folded_bytes) + "}}";
+ }
+ 
+ std::string ProjectionRepresentationsJson(const std::string& tenant,
+-- 
+2.43.0

@@ -1,0 +1,702 @@
+diff --git a/include/rocksdb/revkv_document_c.h b/include/rocksdb/revkv_document_c.h
+--- a/include/rocksdb/revkv_document_c.h
++++ b/include/rocksdb/revkv_document_c.h
+@@ -116,6 +116,10 @@
+                                              size_t request_len,
+                                              RevKVNativeBuffer* result);
+ REVKV_NATIVE_API void revkv_native_buffer_free(RevKVNativeBuffer* buffer);
++REVKV_NATIVE_API int revkv_native_ledger_owner_index(RevKVNativeHandle* handle,
++    const uint8_t* request, size_t request_len, RevKVNativeBuffer* result);
++REVKV_NATIVE_API int revkv_native_ledger_owner_related(RevKVNativeHandle* handle,
++    const uint8_t* request, size_t request_len, RevKVNativeBuffer* result);
+ 
+ #ifdef __cplusplus
+ }  // extern "C"
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -139,7 +139,7 @@
+ }
+ 
+ struct JsonValue {
+-  enum class Type { kString, kStringList, kUint, kBool, kNull };
++  enum class Type { kString, kStringList, kUint, kBool, kNull, kRaw };
+   Type type = Type::kNull;
+   std::string string_value;
+   std::vector<std::string> string_list;
+@@ -149,6 +149,26 @@
+ 
+ class JsonObject {
+  public:
++  // Ledger records contain nested diagnostic payloads. Keep the public request
++  // grammar unchanged; only this bounded reader accepts those payloads.
++  static NativeResult ParseRecord(const std::string& input, JsonObject* out) {
++    Parser parser(input.data(), input.size(), true);
++    std::string error;
++    if (!parser.ParseObject(&out->values_, &error)) {
++      return Error(REVKV_NATIVE_CORRUPTION, "OWNER_INDEX_RECORD_INVALID", error);
++    }
++    return Ok("{}");
++  }
++
++  NativeResult RequireObject(const std::string& key, JsonObject* out) const {
++    auto it = values_.find(key);
++    if (it == values_.end() || it->second.type != JsonValue::Type::kRaw ||
++        it->second.string_value.empty() || it->second.string_value[0] != '{') {
++      return Error(REVKV_NATIVE_CORRUPTION, "OWNER_INDEX_OBJECT_INVALID", key);
++    }
++    return ParseRecord(it->second.string_value, out);
++  }
++
+   static NativeResult Parse(const uint8_t* data, size_t len, JsonObject* out) {
+     if (out == nullptr || (data == nullptr && len != 0)) {
+       return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_JSON",
+@@ -251,7 +271,8 @@
+  private:
+   class Parser {
+    public:
+-    Parser(const char* data, size_t len) : data_(data), len_(len) {}
++    Parser(const char* data, size_t len, bool record_mode = false)
++        : data_(data), len_(len), record_mode_(record_mode) {}
+ 
+     bool ParseObject(std::map<std::string, JsonValue>* values,
+                      std::string* error) {
+@@ -424,6 +445,14 @@
+         value->type = JsonValue::Type::kString;
+         return ParseString(&value->string_value, error);
+       }
++      if (record_mode_ && (data_[pos_] == '{' || data_[pos_] == '[' ||
++                           data_[pos_] == '-')) {
++        const size_t start = pos_;
++        if (!SkipRecordValue(0, error)) return false;
++        value->type = JsonValue::Type::kRaw;
++        value->string_value.assign(data_ + start, pos_ - start);
++        return true;
++      }
+       if (Consume('[')) {
+         value->type = JsonValue::Type::kStringList;
+         SkipWhitespace();
+@@ -461,16 +490,32 @@
+         *error = "unsupported JSON value";
+         return false;
+       }
++      const size_t number_start = pos_;
+       uint64_t number = 0;
+       while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') {
+         uint64_t digit = static_cast<uint64_t>(data_[pos_] - '0');
+         if (number > (std::numeric_limits<uint64_t>::max() - digit) / 10) {
++          if (record_mode_) {
++            pos_ = number_start;
++            value->type = JsonValue::Type::kRaw;
++            return SkipRecordValue(0, error);
++          }
+           *error = "JSON integer overflow";
+           return false;
+         }
+         number = number * 10 + digit;
+         ++pos_;
+       }
++      if (record_mode_ && pos_ < len_ &&
++          (data_[pos_] == '.' || data_[pos_] == 'e' || data_[pos_] == 'E')) {
++        pos_ = number_start;
++        value->type = JsonValue::Type::kRaw;
++        return SkipRecordValue(0, error);
++      }
++      if (record_mode_ && pos_ - number_start > 1 && data_[number_start] == '0') {
++        *error = "leading zero in ledger JSON number";
++        return false;
++      }
+       value->type = JsonValue::Type::kUint;
+       value->uint_value = number;
+       return true;
+@@ -486,8 +531,67 @@
+       return true;
+     }
+ 
++    bool SkipRecordValue(unsigned depth, std::string* error) {
++      SkipWhitespace();
++      if (depth > 64 || pos_ == len_) {
++        *error = "ledger JSON nesting/truncation limit";
++        return false;
++      }
++      if (data_[pos_] == '"') {
++        std::string ignored;
++        return ParseString(&ignored, error);
++      }
++      const bool object = data_[pos_] == '{';
++      if (object || data_[pos_] == '[') {
++        ++pos_;
++        const char end = object ? '}' : ']';
++        std::set<std::string> keys;
++        SkipWhitespace();
++        if (Consume(end)) return true;
++        do {
++          SkipWhitespace();
++          if (object) {
++            std::string key;
++            if (!ParseString(&key, error)) return false;
++            if (!keys.insert(key).second) {
++              *error = "duplicate ledger JSON key";
++              return false;
++            }
++            SkipWhitespace();
++            if (!Consume(':')) { *error = "missing ledger JSON colon"; return false; }
++          }
++          if (!SkipRecordValue(depth + 1, error)) return false;
++          SkipWhitespace();
++          if (Consume(end)) return true;
++        } while (Consume(','));
++        *error = "invalid ledger JSON container";
++        return false;
++      }
++      if (Match("null") || Match("true") || Match("false")) return true;
++      Consume('-');
++      const size_t start = pos_;
++      while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
++      if (pos_ == start || (pos_ - start > 1 && data_[start] == '0')) {
++        *error = "invalid ledger JSON number";
++        return false;
++      }
++      if (Consume('.')) {
++        const size_t fraction = pos_;
++        while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
++        if (pos_ == fraction) { *error = "invalid JSON fraction"; return false; }
++      }
++      if (Consume('e') || Consume('E')) {
++        if (!Consume('+')) Consume('-');
++        const size_t exponent = pos_;
++        while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
++        if (pos_ == exponent) { *error = "invalid JSON exponent"; return false; }
++      }
++      return true;
++    }
++
+     const char* data_;
+     size_t len_;
++    bool record_mode_;
+     size_t pos_ = 0;
+   };
+ 
+@@ -2575,6 +2679,112 @@
+   return true;
+ }
+ 
++// Derived, rebuildable index. R: and O: remain the only lifecycle authority.
++constexpr char kOwnerIndexPrefix[] = "IX1:";
++constexpr char kOwnerIndexQualified[] = "IX1:Q";
++constexpr size_t kOwnerIndexBuildBytes = 32ULL * 1024 * 1024;
++constexpr size_t kOwnerIndexBuildRows = 100000;
++
++struct OwnerIndexIdentity {
++  std::string scope;
++  std::string generation_scope;
++  std::string id;
++  uint64_t incarnation = 1;
++  std::string value() const {
++    std::string result;
++    PutU64(incarnation, &result);
++    result += id;
++    return result;
++  }
++  std::string entry() const { return "IX1:A:" + scope + ":" + id; }
++  std::string high() const { return "IX1:H:" + scope; }
++  std::string generation_entry() const { return "IX1:G:" + generation_scope + ":" + id; }
++};
++
++bool OwnerGenerationScope(const JsonObject& fields, std::string* scope) {
++  std::string encoded;
++  for (const char* name : {"tenant_id", "doc_id"}) {
++    std::string value;
++    if (fields.RequireString(name, &value).status != REVKV_NATIVE_OK ||
++        value.empty() || value.find('\0') != std::string::npos) return false;
++    PutBytes32(value, &encoded);
++  }
++  for (const char* name : {"epoch", "generation"}) {
++    uint64_t value;
++    if (fields.RequireUint(name, &value).status != REVKV_NATIVE_OK || !value) return false;
++    PutU64(value, &encoded);
++  }
++  *scope = HashHex(Sha256(encoded));
++  return true;
++}
++
++bool OwnerIndexOutbox(const std::string& id, const std::string& record, bool* released) {
++  JsonObject fields;
++  std::string embedded, schema, state;
++  if (JsonObject::ParseRecord(record, &fields).status != REVKV_NATIVE_OK ||
++      fields.RequireString("outbox_id", &embedded).status != REVKV_NATIVE_OK || embedded != id)
++    return false;
++  // Unknown schemas/states must remain visible to the existing safe recovery.
++  *released = fields.RequireString("schema", &schema).status == REVKV_NATIVE_OK &&
++      schema == "revkv.native.owner-outbox.v2" &&
++      fields.RequireString("state", &state).status == REVKV_NATIVE_OK && state == "RELEASED";
++  return true;
++}
++
++bool OwnerIndexScope(const JsonObject& fields, std::string* scope) {
++  std::string encoded;
++  for (const char* name : {"tenant_id", "doc_id", "representation",
++                           "artifact_identity", "compute_signature"}) {
++    std::string value;
++    if (fields.RequireString(name, &value).status != REVKV_NATIVE_OK ||
++        value.empty() || value.find('\0') != std::string::npos) return false;
++    PutBytes32(value, &encoded);
++  }
++  for (const char* name : {"epoch", "generation"}) {
++    uint64_t value;
++    if (fields.RequireUint(name, &value).status != REVKV_NATIVE_OK || value == 0)
++      return false;
++    PutU64(value, &encoded);
++  }
++  *scope = HashHex(Sha256(encoded));
++  return true;
++}
++
++bool OwnerIndexRecord(const std::string& id, const std::string& record,
++                      OwnerIndexIdentity* identity) {
++  JsonObject fields, owner;
++  if (JsonObject::ParseRecord(record, &fields).status != REVKV_NATIVE_OK ||
++      fields.RequireObject("owner", &owner).status != REVKV_NATIVE_OK) return false;
++  std::string embedded_id, tenant, document, representation, artifact, signature;
++  uint64_t epoch, generation;
++  std::optional<uint64_t> incarnation;
++  if (fields.RequireString("record_id", &embedded_id).status != REVKV_NATIVE_OK ||
++      embedded_id != id || id.empty() || id.size() > 256 ||
++      fields.RequireString("tenant_id", &tenant).status != REVKV_NATIVE_OK ||
++      fields.RequireString("doc_id", &document).status != REVKV_NATIVE_OK ||
++      fields.RequireString("representation", &representation).status != REVKV_NATIVE_OK ||
++      owner.RequireString("key", &artifact).status != REVKV_NATIVE_OK ||
++      owner.RequireString("compute_signature", &signature).status != REVKV_NATIVE_OK ||
++      owner.RequireUint("epoch", &epoch).status != REVKV_NATIVE_OK ||
++      owner.RequireUint("generation", &generation).status != REVKV_NATIVE_OK ||
++      owner.OptionalUint("cache_incarnation", &incarnation).status != REVKV_NATIVE_OK ||
++      (incarnation.has_value() && *incarnation == 0)) return false;
++  const std::string descriptor =
++      "{\"tenant_id\":" + JsonEscape(tenant) + ",\"doc_id\":" + JsonEscape(document) +
++      ",\"representation\":" + JsonEscape(representation) +
++      ",\"artifact_identity\":" + JsonEscape(artifact) +
++      ",\"compute_signature\":" + JsonEscape(signature) +
++      ",\"epoch\":" + std::to_string(epoch) +
++      ",\"generation\":" + std::to_string(generation) + "}";
++  JsonObject scope_fields;
++  if (JsonObject::ParseRecord(descriptor, &scope_fields).status != REVKV_NATIVE_OK ||
++      !OwnerIndexScope(scope_fields, &identity->scope) ||
++      !OwnerGenerationScope(scope_fields, &identity->generation_scope)) return false;
++  identity->id = id;
++  identity->incarnation = incarnation.value_or(1);
++  return true;
++}
++
+ std::string DocumentKey(const std::string& tenant,
+                         const std::string& document) {
+   std::string key("RVK1", 4);
+@@ -4950,15 +5160,147 @@
+     const char* prefix =
+         kind == "owner" ? kOwnerRecordPrefix : kOutboxRecordPrefix;
+     batch.Put(owner_cf_, std::string(prefix) + record_id, record_json);
++    const size_t authority_batch_bytes = batch.GetDataSize();
++    const uint32_t authority_operations = batch.Count();
++    result = MaintainOwnerIndex(&batch, sequence - 1, kind, record_id, record_json);
++    if (result.status != REVKV_NATIVE_OK) return result;
+     WriteOptions options;
+     options.sync = true;
++    OwnerIndexCrash("BEFORE_APPLY");
+     status = db_->Write(options, &batch);
+     if (!status.ok()) return StatusError(status, "ledger apply");
++    OwnerIndexCrash("AFTER_APPLY");
+     IncrementWrite();
+-    return Ok("{\"authority\":\"ROCKSDB_COLUMN_FAMILY\",\"kind\":" +
++    return Ok("{\"authority\":\"ROCKSDB_COLUMN_FAMILY\",\"index_batch_bytes\":" +
++              std::to_string(batch.GetDataSize() - authority_batch_bytes) +
++              ",\"index_operations\":" + std::to_string(batch.Count() - authority_operations) + ",\"kind\":" +
+               JsonEscape(kind) + ",\"record_id\":" + JsonEscape(record_id) +
+               ",\"schema\":\"revkv.native.ledger-apply.v2\",\"sequence\":" +
+-              std::to_string(sequence) + "}");
++              std::to_string(sequence) + ",\"write_batch_bytes\":" + std::to_string(batch.GetDataSize()) + "}");
++  }
++
++  NativeResult LedgerOwnerIndex(const JsonObject& request) {
++    std::string mode;
++    NativeResult result = request.RequireString("mode", &mode);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    std::unique_lock<std::mutex> lock(write_mutex_);
++    std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    PublicationWork work;
++    result = RecoverPendingPublicationsLocked(&work);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (mode == "qualify") return QualifyOwnerIndex(request);
++    if (mode != "lookup" && mode != "generation" && mode != "pending_outbox")
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT,
++          "OWNER_INDEX_MODE", "unsupported owner index operation");
++    const std::vector<std::string>* descriptors = nullptr;
++    result = request.RequireStringList("scopes", &descriptors);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    bool latest_only = false;
++    result = request.OptionalBool("latest_only", false, &latest_only);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    std::vector<std::string> scopes;
++    for (const std::string& descriptor : *descriptors) {
++      JsonObject fields;
++      std::string scope;
++      if (JsonObject::ParseRecord(descriptor, &fields).status != REVKV_NATIVE_OK ||
++          !(mode == "generation" ? OwnerGenerationScope(fields, &scope) : OwnerIndexScope(fields, &scope)))
++        return Error(REVKV_NATIVE_INVALID_ARGUMENT,
++              "OWNER_INDEX_SCOPE", "invalid complete artifact scope");
++      scopes.push_back(scope);
++    }
++    if ((mode == "generation" && scopes.size() != 1) ||
++        (mode == "pending_outbox" && !scopes.empty()))
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "OWNER_INDEX_SCOPE", "invalid related lookup scope count");
++    const ROCKSDB_NAMESPACE::Snapshot* snapshot = db_->GetSnapshot();
++    if (snapshot == nullptr) return Error(REVKV_NATIVE_INTERNAL,
++        "SNAPSHOT_FAILED", "no owner index snapshot");
++    struct Guard {
++      DB* db; const ROCKSDB_NAMESPACE::Snapshot* snapshot;
++      ~Guard() { db->ReleaseSnapshot(snapshot); }
++    } guard{db_, snapshot};
++    const bool checked = owner_index_checked_;
++    lock.unlock();
++    gate.unlock();
++    ReadOptions options;
++    options.snapshot = snapshot;
++    uint64_t sequence = 0;
++    result = ReadLedgerSequence(options, &sequence);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    bool qualified = false;
++    result = OwnerIndexQualified(options, sequence, &qualified);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (!checked || !qualified) return Ok("{\"available\":false,"
++        "\"reason\":\"UNQUALIFIED_OR_SEQUENCE_CHANGED\"}");
++    if (mode != "lookup") return ReadRelatedIndex(options, sequence, mode,
++        scopes.empty() ? "" : scopes[0]);
++    size_t entries = 0, gets = 0;
++    std::string groups = "[";
++    for (size_t n = 0; n < scopes.size(); ++n) {
++      const std::string& scope = scopes[n];
++      const std::string prefix = "IX1:A:" + scope + ":";
++      std::string high;
++      Status status = db_->Get(options, owner_cf_, "IX1:H:" + scope, &high);
++      if (!status.ok() && !status.IsNotFound()) return StatusError(status, "index high water");
++      const bool absent = status.IsNotFound();
++      std::vector<std::pair<std::string, std::string>> selected;
++      std::unique_ptr<Iterator> iterator(db_->NewIterator(options, owner_cf_));
++      iterator->Seek(prefix);
++      if (absent) {
++        if (iterator->Valid() && iterator->key().starts_with(prefix))
++          return OwnerIndexCorruption("high water missing with candidate entries");
++      } else if (high.size() <= 8) {
++        return OwnerIndexCorruption("malformed high water");
++      } else if (latest_only) {
++        const std::string id = high.substr(8);
++        std::string entry;
++        status = db_->Get(options, owner_cf_, prefix + id, &entry);
++        if (!status.ok() || entry != high) return OwnerIndexCorruption("high water entry missing");
++        selected.emplace_back(id, high);
++      } else {
++        std::string maximum;
++        for (; iterator->Valid() && iterator->key().starts_with(prefix); iterator->Next()) {
++          const std::string id = iterator->key().ToString().substr(prefix.size());
++          const std::string value = iterator->value().ToString();
++          selected.emplace_back(id, value);
++          if (value > maximum) maximum = value;
++          if (selected.size() > kOwnerIndexBuildRows)
++            return OwnerIndexCorruption("artifact response row limit");
++        }
++        if (maximum != high) return OwnerIndexCorruption("candidate/high water mismatch");
++      }
++      if (!iterator->status().ok()) return StatusError(iterator->status(), "owner index iterate");
++      if (n) groups += ',';
++      std::string group_rows = "[";
++      uint64_t high_incarnation = 0;
++      for (size_t i = 0; i < selected.size(); ++i) {
++        const auto& entry = selected[i];
++        ++entries;
++        std::string record;
++        status = db_->Get(options, owner_cf_, std::string(kOwnerRecordPrefix) + entry.first, &record);
++        ++gets;
++        if (!status.ok()) return OwnerIndexCorruption("indexed authority row missing/unreadable");
++        OwnerIndexIdentity identity;
++        if (!OwnerIndexRecord(entry.first, record, &identity) || identity.scope != scope ||
++            identity.value() != entry.second)
++          return OwnerIndexCorruption("indexed authority identity mismatch");
++        high_incarnation = std::max(high_incarnation, identity.incarnation);
++        if (i) group_rows += ',';
++        group_rows += "{\"record_id\":" + JsonEscape(entry.first) +
++                  ",\"record_json\":" + JsonEscape(record) + "}";
++        if (groups.size() + group_rows.size() > 112ULL * 1024 * 1024)
++          return OwnerIndexCorruption("owner index response byte limit");
++      }
++      groups += "{\"high_water\":" + std::to_string(high_incarnation) +
++          ",\"records\":" + group_rows + "],\"scope\":" + JsonEscape(scope) + "}";
++    }
++    groups += ']';
++    IncrementRead();
++    return Ok("{\"authority_gets\":" + std::to_string(gets) +
++        ",\"available\":true,\"database_id\":" + JsonEscape(database_id_) +
++        ",\"groups\":" + groups +
++        ",\"historical_scan\":false,\"index_entries\":" + std::to_string(entries) +
++        ",\"publication_full_scan\":" + (work.full_scan ? "true" : "false") +
++        ",\"schema\":\"revkv.native.owner-index.v1\",\"sequence\":" + std::to_string(sequence) + "}");
+   }
+ 
+   NativeResult LedgerGet(const JsonObject& request) {
+@@ -5498,7 +5840,7 @@
+     batch->Put(owner_cf_, kOwnerSequenceKey, std::to_string(sequence));
+     batch->Put(owner_cf_, std::string(kOutboxRecordPrefix) + outbox_id,
+                outbox_json);
+-    return Ok("{}");
++    return MaintainOwnerIndex(batch, sequence - 1, "outbox", outbox_id, outbox_json);
+   }
+ 
+   NativeResult LoadMutationReplay(const std::string& key,
+@@ -5770,6 +6112,219 @@
+     return Ok("{}");
+   }
+ 
++  static NativeResult OwnerIndexCorruption(const std::string& reason) {
++    return Error(REVKV_NATIVE_CORRUPTION, "OWNER_INDEX_CORRUPTION", reason);
++  }
++
++  NativeResult ReadRelatedIndex(const ReadOptions& options, uint64_t sequence,
++                                const std::string& mode, const std::string& scope) {
++    const bool owners = mode == "generation";
++    const std::string prefix = owners ? "IX1:G:" + scope + ":" : "IX1:P:";
++    std::unique_ptr<Iterator> iterator(db_->NewIterator(options, owner_cf_));
++    std::string rows = "[";
++    size_t found = 0;
++    uint64_t released = 0;
++    if (!owners) {
++      std::string count;
++      Status status = db_->Get(options, owner_cf_, "IX1:C:released", &count);
++      if (!status.ok() || !DecodeSequence(count, &released))
++        return OwnerIndexCorruption("missing/corrupt released outbox count");
++    }
++    for (iterator->Seek(prefix); iterator->Valid() && iterator->key().starts_with(prefix); iterator->Next()) {
++      const std::string id = iterator->key().ToString().substr(prefix.size());
++      std::string record;
++      Status status = db_->Get(options, owner_cf_, std::string(owners ? kOwnerRecordPrefix : kOutboxRecordPrefix) + id, &record);
++      if (!status.ok()) return OwnerIndexCorruption("related authority row missing/unreadable");
++      if (owners) {
++        OwnerIndexIdentity identity;
++        if (!OwnerIndexRecord(id, record, &identity) || identity.generation_scope != scope ||
++            iterator->value() != Slice(identity.value()))
++          return OwnerIndexCorruption("related generation identity mismatch");
++      } else {
++        bool terminal = false;
++        if (!OwnerIndexOutbox(id, record, &terminal) || terminal || iterator->value() != Slice(id))
++          return OwnerIndexCorruption("pending outbox index mismatch");
++      }
++      if (found++) rows += ',';
++      rows += "{\"record_id\":" + JsonEscape(id) + ",\"record_json\":" + JsonEscape(record) + "}";
++      if (found > kOwnerIndexBuildRows || rows.size() > 112ULL * 1024 * 1024)
++        return OwnerIndexCorruption("related index response bound exceeded");
++    }
++    if (!iterator->status().ok()) return StatusError(iterator->status(), "related index iterate");
++    rows += ']';
++    IncrementRead();
++    return Ok("{\"authority_gets\":" + std::to_string(found) +
++        ",\"available\":true,\"database_id\":" + JsonEscape(database_id_) +
++        ",\"historical_scan\":false,\"kind\":" + JsonEscape(mode) +
++        ",\"records\":" + rows + ",\"released_count\":" + std::to_string(released) +
++        ",\"schema\":\"revkv.native.related-index.v1\",\"sequence\":" + std::to_string(sequence) + "}");
++  }
++
++  static void OwnerIndexCrash(const char* phase) {
++    const char* selected = std::getenv("REVKV_NATIVE_TEST_ONLY_OWNER_INDEX_CRASH");
++    if (selected != nullptr && std::strcmp(selected, phase) == 0) std::_Exit(88);
++  }
++
++  NativeResult OwnerIndexQualified(const ReadOptions& options, uint64_t sequence,
++                                   bool* qualified) {
++    std::string marker;
++    Status status = db_->Get(options, owner_cf_, kOwnerIndexQualified, &marker);
++    if (!status.ok() && !status.IsNotFound()) return StatusError(status, "owner index marker");
++    *qualified = status.ok() && marker == std::to_string(sequence);
++    return Ok("{}");
++  }
++
++  NativeResult MaintainOwnerIndex(WriteBatch* batch, uint64_t previous_sequence,
++                                  const std::string& kind, const std::string& id,
++                                  const std::string& record) {
++    bool qualified = false;
++    NativeResult result = OwnerIndexQualified(ReadOptions(), previous_sequence, &qualified);
++    if (result.status != REVKV_NATIVE_OK || !qualified) return result;
++    if (kind == "owner") {
++      OwnerIndexIdentity identity, old_identity;
++      std::string old;
++      Status status = db_->Get(ReadOptions(), owner_cf_, std::string(kOwnerRecordPrefix) + id, &old);
++      if (!status.ok() && !status.IsNotFound()) return StatusError(status, "owner index old row");
++      if (!OwnerIndexRecord(id, record, &identity) ||
++          (status.ok() && (!OwnerIndexRecord(id, old, &old_identity) ||
++                          old_identity.scope != identity.scope ||
++                          old_identity.incarnation != identity.incarnation))) {
++        // Preserve the old opaque ledger API's semantics. Invalid/rebound rows
++        // invalidate ALL index reads; authoritative Python validation fails closed.
++        batch->Delete(owner_cf_, kOwnerIndexQualified);
++        return Ok("{}");
++      }
++      if (status.IsNotFound()) {
++        std::string high;
++        status = db_->Get(ReadOptions(), owner_cf_, identity.high(), &high);
++        if (!status.ok() && !status.IsNotFound()) return StatusError(status, "owner index high read");
++        const std::string value = identity.value();
++        batch->Put(owner_cf_, identity.entry(), value);
++        batch->Put(owner_cf_, identity.generation_entry(), value);
++        if (status.IsNotFound() || high < value) batch->Put(owner_cf_, identity.high(), value);
++      }
++    } else {
++      bool released = false, was_released = false;
++      std::string old;
++      Status status = db_->Get(ReadOptions(), owner_cf_, std::string(kOutboxRecordPrefix) + id, &old);
++      if (!status.ok() && !status.IsNotFound()) return StatusError(status, "indexed outbox old read");
++      const bool existed = status.ok();
++      if (!OwnerIndexOutbox(id, record, &released) || (existed && !OwnerIndexOutbox(id, old, &was_released))) {
++        batch->Delete(owner_cf_, kOwnerIndexQualified);
++        return Ok("{}");
++      }
++      if (!existed || released != was_released) {
++        if (released) batch->Delete(owner_cf_, "IX1:P:" + id);
++        else batch->Put(owner_cf_, "IX1:P:" + id, id);
++      }
++      if (released != was_released) {
++        std::string count;
++        uint64_t value = 0;
++        status = db_->Get(ReadOptions(), owner_cf_, "IX1:C:released", &count);
++        if (!status.ok() || !DecodeSequence(count, &value) ||
++            (released && value == std::numeric_limits<uint64_t>::max()) || (!released && !value))
++          return OwnerIndexCorruption("outbox count cannot advance");
++        batch->Put(owner_cf_, "IX1:C:released", std::to_string(released ? value + 1 : value - 1));
++      }
++    }
++    batch->Put(owner_cf_, kOwnerIndexQualified, std::to_string(previous_sequence + 1));
++    return Ok("{}");
++  }
++
++  NativeResult QualifyOwnerIndex(const JsonObject& request) {
++    uint64_t expected = 0, sequence = 0;
++    NativeResult result = request.RequireUint("expected_sequence", &expected);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    result = ReadLedgerSequence(ReadOptions(), &sequence);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (sequence != expected) return Error(REVKV_NATIVE_CONFLICT,
++        "LEDGER_SEQUENCE_CONFLICT", "owner index qualification raced a writer");
++    owner_index_checked_ = false;
++    std::map<std::string, std::string> desired;
++    size_t owners = 0, bytes = 0;
++    std::unique_ptr<Iterator> iterator(db_->NewIterator(ReadOptions(), owner_cf_));
++    for (iterator->Seek(kOwnerRecordPrefix);
++         iterator->Valid() && iterator->key().starts_with(kOwnerRecordPrefix);
++         iterator->Next()) {
++      ++owners;
++      bytes += iterator->value().size();
++      if (owners > kOwnerIndexBuildRows || bytes > kOwnerIndexBuildBytes)
++        return Ok("{\"available\":false,\"reason\":\"BUILD_LIMIT_FULL_SCAN_FALLBACK\"}");
++      OwnerIndexIdentity identity;
++      if (!OwnerIndexRecord(iterator->key().ToString().substr(2), iterator->value().ToString(), &identity))
++        return Ok("{\"available\":false,\"reason\":\"UNINDEXABLE_AUTHORITY_FULL_SCAN_FALLBACK\"}");
++      const std::string value = identity.value();
++      desired[identity.entry()] = value;
++      desired[identity.generation_entry()] = value;
++      auto& high = desired[identity.high()];
++      if (high < value) high = value;
++    }
++    if (!iterator->status().ok()) return StatusError(iterator->status(), "index build authority scan");
++    size_t outboxes = 0;
++    uint64_t released_count = 0;
++    for (iterator->Seek(kOutboxRecordPrefix);
++         iterator->Valid() && iterator->key().starts_with(kOutboxRecordPrefix); iterator->Next()) {
++      ++outboxes;
++      bytes += iterator->value().size();
++      if (owners + outboxes > kOwnerIndexBuildRows || bytes > kOwnerIndexBuildBytes)
++        return Ok("{\"available\":false,\"reason\":\"BUILD_LIMIT_FULL_SCAN_FALLBACK\"}");
++      const std::string id = iterator->key().ToString().substr(2);
++      bool released = false;
++      if (!OwnerIndexOutbox(id, iterator->value().ToString(), &released))
++        return Ok("{\"available\":false,\"reason\":\"UNINDEXABLE_OUTBOX_FULL_SCAN_FALLBACK\"}");
++      if (released) ++released_count;
++      else desired["IX1:P:" + id] = id;
++    }
++    if (!iterator->status().ok()) return StatusError(iterator->status(), "index build outbox scan");
++    desired["IX1:C:released"] = std::to_string(released_count);
++    desired[kOwnerIndexQualified] = std::to_string(sequence);
++    WriteBatch batch;
++    size_t existing_keys = 0, changed_keys = 0, index_bytes = 0;
++    std::set<std::string> present;
++    for (iterator->Seek(kOwnerIndexPrefix);
++         iterator->Valid() && iterator->key().starts_with(kOwnerIndexPrefix);
++         iterator->Next()) {
++      const std::string key = iterator->key().ToString();
++      if (++existing_keys > 3 * kOwnerIndexBuildRows + 2)
++        return OwnerIndexCorruption("index audit row bound exceeded");
++      auto entry = desired.find(key);
++      if (entry == desired.end()) { batch.Delete(owner_cf_, key); ++changed_keys; }
++      else {
++        present.insert(key);
++        if (iterator->value() != Slice(entry->second)) {
++          batch.Put(owner_cf_, key, entry->second); ++changed_keys;
++        }
++      }
++    }
++    if (!iterator->status().ok()) return StatusError(iterator->status(), "index qualification scan");
++    for (const auto& entry : desired) {
++      index_bytes += entry.first.size() + entry.second.size();
++      if (!present.count(entry.first)) {
++        batch.Put(owner_cf_, entry.first, entry.second); ++changed_keys;
++      }
++    }
++    if (batch.GetDataSize() > kOwnerIndexBuildBytes)
++      return Ok("{\"available\":false,\"reason\":\"BUILD_BATCH_LIMIT_FULL_SCAN_FALLBACK\"}");
++    if (changed_keys) {
++      WriteOptions options; options.sync = true;
++      OwnerIndexCrash("BEFORE_QUALIFY");
++      Status status = db_->Write(options, &batch);
++      if (!status.ok()) return StatusError(status, "owner index qualify");
++      OwnerIndexCrash("AFTER_QUALIFY");
++      IncrementWrite();
++    }
++    owner_index_checked_ = true;
++    return Ok("{\"authority_bytes\":" + std::to_string(bytes) +
++        ",\"authority_rows\":" + std::to_string(owners) +
++        ",\"available\":true,\"changed_keys\":" + std::to_string(changed_keys) +
++        ",\"historical_scan\":true" +
++        ",\"index_keys\":" + std::to_string(desired.size()) +
++        ",\"index_logical_bytes\":" + std::to_string(index_bytes) +
++        ",\"outbox_rows\":" + std::to_string(outboxes) +
++        ",\"schema\":\"revkv.native.owner-index-qualification.v1\",\"sequence\":" + std::to_string(sequence) +
++        ",\"write_batch_bytes\":" + std::to_string(changed_keys ? batch.GetDataSize() : 0) + "}");
++  }
++
+   NativeResult RecoverAllPublications() {
+     std::unique_lock<std::mutex> lock(write_mutex_);
+     std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
+@@ -5831,6 +6386,7 @@
+   std::shared_ptr<RuntimeState> runtime_;
+   std::shared_ptr<DocumentMergeOperator> merge_operator_;
+   std::mutex write_mutex_;
++  bool owner_index_checked_ = false;  // guarded by write_mutex_; qualified on every open
+ };
+ 
+ }  // namespace
+@@ -6149,6 +6705,22 @@
+       });
+ }
+ 
++int revkv_native_ledger_owner_index(RevKVNativeHandle* handle, const uint8_t* request,
++                                  size_t request_len, RevKVNativeBuffer* result) {
++  return HandleOperation(handle, request, request_len, result, "ledger_owner_index",
++      [](DocumentEngine& engine, const JsonObject& parsed) {
++        return engine.LedgerOwnerIndex(parsed);
++      });
++}
++
++int revkv_native_ledger_owner_related(RevKVNativeHandle* handle, const uint8_t* request,
++                                    size_t request_len, RevKVNativeBuffer* result) {
++  return HandleOperation(handle, request, request_len, result, "ledger_owner_related",
++      [](DocumentEngine& engine, const JsonObject& parsed) {
++        return engine.LedgerOwnerIndex(parsed);
++      });
++}
++
+ void revkv_native_buffer_free(RevKVNativeBuffer* buffer) {
+   if (buffer == nullptr) return;
+   std::free(buffer->data);

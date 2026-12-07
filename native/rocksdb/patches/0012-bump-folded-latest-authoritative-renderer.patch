@@ -1,0 +1,20 @@
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -2817,7 +2817,7 @@ std::string FoldedV2Json(const DocumentState& state,
+            "\"history_semantics\":\"CURRENT_EFFECTIVE_ONLY\"," 
+            "\"oracle\":{\"reconstructed_sha256\":null,"
+            "\"verified\":false},"
+-           "\"renderer_version\":\"rockskv.folded-updates.v4\"," 
++           "\"renderer_version\":\"rockskv.folded-updates.v5\"," 
+            "\"representation_kind\":\"FOLDED_UPDATES_V2\","
+            "\"status\":\"UNSUPPORTED\","
+            "\"summary\":{\"effective_update_count\":0,"
+@@ -2851,7 +2851,7 @@ std::string FoldedV2Json(const DocumentState& state,
+          JsonEscape(HashHex(Sha256(reconstructed))) +
+          ",\"verified\":true},"
+-         "\"renderer_version\":\"rockskv.folded-updates.v4\"," 
++         "\"renderer_version\":\"rockskv.folded-updates.v5\"," 
+          "\"representation_kind\":\"FOLDED_UPDATES_V2\","
+          "\"status\":\"SUPPORTED\","
+          "\"summary\":{\"effective_update_count\":" +

@@ -1,0 +1,1156 @@
+diff --git a/include/rocksdb/revkv_document_c.h b/include/rocksdb/revkv_document_c.h
+index 4df506b..461b7a1 100644
+--- a/include/rocksdb/revkv_document_c.h
++++ b/include/rocksdb/revkv_document_c.h
+@@ -57,6 +57,9 @@ REVKV_NATIVE_API int revkv_native_patch(RevKVNativeHandle* handle,
+                                         const uint8_t* request,
+                                         size_t request_len,
+                                         RevKVNativeBuffer* result);
++REVKV_NATIVE_API int revkv_native_mutation_replay(
++    RevKVNativeHandle* handle, const uint8_t* request, size_t request_len,
++    RevKVNativeBuffer* result);
+ REVKV_NATIVE_API int revkv_native_get_latest(RevKVNativeHandle* handle,
+                                              const uint8_t* request,
+                                              size_t request_len,
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+index 69298c6..a6278b1 100644
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -55,12 +55,18 @@ constexpr char kFormatGuardMagic[] = "RVKVFMT1";
+ constexpr char kOwnerSequenceKey[] = "M:sequence";
+ constexpr char kOwnerRecordPrefix[] = "R:";
+ constexpr char kOutboxRecordPrefix[] = "O:";
++constexpr char kMutationReplayPrefix[] = "I:";
++constexpr char kPutMutationReplayPrefix[] = "P:";
++constexpr char kLegacyPutQuarantinePrefix[] = "Q:";
++constexpr char kLegacyPutQuarantineMagic[] = "RVKVLPQ1";
++constexpr char kMutationReplayMagic[] = "RVKVIDM1";
+ constexpr char kStateMagic[] = "RVKVDOC1";
+ constexpr char kOperandMagic[] = "RVKVPAT1";
+ constexpr uint16_t kRepresentationVersion = 2;
+ constexpr uint16_t kPatchOperandVersion = 3;
+ constexpr uint16_t kFormatGuardSchemaVersion = 1;
+-constexpr uint16_t kWriterVersion = 3;
++constexpr uint16_t kWriterVersion = 4;
++constexpr uint16_t kMutationReplayVersion = 1;
+ constexpr uint64_t kMaxDocumentBytes = 256ULL * 1024 * 1024;
+ constexpr uint64_t kMaxLedgerRecordBytes = 32ULL * 1024 * 1024;
+ constexpr uint32_t kMaxPatchCount = 1000000;
+@@ -738,6 +744,181 @@ struct StateIdentity {
+   Hash hash{};
+ };
+ 
++enum class MutationOperation : uint8_t {
++  kPut = 1,
++  kPatch = 2,
++  kRebase = 3,
++  kDelete = 4,
++};
++
++struct MutationReplay {
++  MutationOperation operation = MutationOperation::kPut;
++  uint64_t document_epoch = 0;
++  std::string document_key;
++  std::string request_id;
++  Hash request_digest{};
++  bool has_source = false;
++  bool source_deleted = false;
++  StateIdentity source;
++  bool target_deleted = false;
++  StateIdentity target;
++  std::string coordinate_system;
++  uint64_t request_start = 0;
++  uint64_t request_end = 0;
++  bool has_expected_old = false;
++  Hash expected_old_hash{};
++  Hash replacement_hash{};
++  bool has_result_hash = false;
++  Hash result_hash{};
++  bool arm_natural_rebase_after_patch = false;
++  bool has_expected_epoch = false;
++  uint64_t expected_epoch = 0;
++  bool has_expected_generation = false;
++  uint64_t expected_generation = 0;
++  bool has_expected_hash = false;
++  Hash expected_hash{};
++};
++
++const char* MutationOperationName(MutationOperation operation) {
++  switch (operation) {
++    case MutationOperation::kPut:
++      return "put";
++    case MutationOperation::kPatch:
++      return "patch";
++    case MutationOperation::kRebase:
++      return "rebase";
++    case MutationOperation::kDelete:
++      return "delete";
++  }
++  return "unknown";
++}
++
++void EncodeReplayIdentity(const StateIdentity& identity, std::string* out) {
++  PutU64(identity.epoch, out);
++  PutU64(identity.generation, out);
++  PutU64(identity.revision, out);
++  out->append(reinterpret_cast<const char*>(identity.hash.data()),
++              identity.hash.size());
++}
++
++bool DecodeReplayIdentity(BinaryReader* reader, StateIdentity* identity) {
++  return reader->U64(&identity->epoch) &&
++         reader->U64(&identity->generation) &&
++         reader->U64(&identity->revision) &&
++         reader->Raw(identity->hash.size(), identity->hash.data());
++}
++
++std::string EncodeMutationReplay(const MutationReplay& replay) {
++  std::string encoded(kMutationReplayMagic,
++                      sizeof(kMutationReplayMagic) - 1);
++  PutU16(kMutationReplayVersion, &encoded);
++  encoded.push_back(static_cast<char>(replay.operation));
++  uint8_t flags = 0;
++  if (replay.has_source) flags |= 1;
++  if (replay.source_deleted) flags |= 2;
++  if (replay.target_deleted) flags |= 4;
++  if (replay.has_expected_old) flags |= 8;
++  if (replay.has_result_hash) flags |= 16;
++  if (replay.arm_natural_rebase_after_patch) flags |= 32;
++  encoded.push_back(static_cast<char>(flags));
++  uint8_t expectation_flags = 0;
++  if (replay.has_expected_epoch) expectation_flags |= 1;
++  if (replay.has_expected_generation) expectation_flags |= 2;
++  if (replay.has_expected_hash) expectation_flags |= 4;
++  encoded.push_back(static_cast<char>(expectation_flags));
++  PutU64(replay.document_epoch, &encoded);
++  encoded.append(reinterpret_cast<const char*>(replay.request_digest.data()),
++                 replay.request_digest.size());
++  EncodeReplayIdentity(replay.source, &encoded);
++  EncodeReplayIdentity(replay.target, &encoded);
++  PutBytes32(replay.document_key, &encoded);
++  PutBytes32(replay.request_id, &encoded);
++  PutBytes32(replay.coordinate_system, &encoded);
++  PutU64(replay.request_start, &encoded);
++  PutU64(replay.request_end, &encoded);
++  encoded.append(
++      reinterpret_cast<const char*>(replay.expected_old_hash.data()),
++      replay.expected_old_hash.size());
++  encoded.append(reinterpret_cast<const char*>(replay.replacement_hash.data()),
++                 replay.replacement_hash.size());
++  encoded.append(reinterpret_cast<const char*>(replay.result_hash.data()),
++                 replay.result_hash.size());
++  PutU64(replay.expected_epoch, &encoded);
++  PutU64(replay.expected_generation, &encoded);
++  encoded.append(reinterpret_cast<const char*>(replay.expected_hash.data()),
++                 replay.expected_hash.size());
++  return encoded;
++}
++
++bool DecodeMutationReplay(const Slice& encoded, MutationReplay* replay) {
++  BinaryReader reader(encoded);
++  std::string magic;
++  uint16_t version = 0;
++  uint8_t operation = 0;
++  uint8_t flags = 0;
++  uint8_t expectation_flags = 0;
++  if (!reader.Bytes(sizeof(kMutationReplayMagic) - 1, &magic) ||
++      magic != std::string(kMutationReplayMagic,
++                           sizeof(kMutationReplayMagic) - 1) ||
++      !reader.U16(&version) || version != kMutationReplayVersion ||
++      !reader.U8(&operation) ||
++      operation < static_cast<uint8_t>(MutationOperation::kPut) ||
++      operation > static_cast<uint8_t>(MutationOperation::kDelete) ||
++      !reader.U8(&flags) || (flags & ~63) != 0 ||
++      !reader.U8(&expectation_flags) || (expectation_flags & ~7) != 0 ||
++      !reader.U64(&replay->document_epoch) ||
++      !reader.Raw(replay->request_digest.size(),
++                  replay->request_digest.data()) ||
++      !DecodeReplayIdentity(&reader, &replay->source) ||
++      !DecodeReplayIdentity(&reader, &replay->target) ||
++      !reader.Bytes32(&replay->document_key) ||
++      !reader.Bytes32(&replay->request_id) ||
++      !reader.Bytes32(&replay->coordinate_system) ||
++      !reader.U64(&replay->request_start) ||
++      !reader.U64(&replay->request_end) ||
++      !reader.Raw(replay->expected_old_hash.size(),
++                  replay->expected_old_hash.data()) ||
++      !reader.Raw(replay->replacement_hash.size(),
++                  replay->replacement_hash.data()) ||
++      !reader.Raw(replay->result_hash.size(), replay->result_hash.data()) ||
++      !reader.U64(&replay->expected_epoch) ||
++      !reader.U64(&replay->expected_generation) ||
++      !reader.Raw(replay->expected_hash.size(), replay->expected_hash.data()) ||
++      !reader.Done()) {
++    return false;
++  }
++  replay->operation = static_cast<MutationOperation>(operation);
++  replay->has_source = (flags & 1) != 0;
++  replay->source_deleted = (flags & 2) != 0;
++  replay->target_deleted = (flags & 4) != 0;
++  replay->has_expected_old = (flags & 8) != 0;
++  replay->has_result_hash = (flags & 16) != 0;
++  replay->arm_natural_rebase_after_patch = (flags & 32) != 0;
++  replay->has_expected_epoch = (expectation_flags & 1) != 0;
++  replay->has_expected_generation = (expectation_flags & 2) != 0;
++  replay->has_expected_hash = (expectation_flags & 4) != 0;
++  if (replay->document_epoch == 0 || replay->request_id.empty() ||
++      replay->document_key.empty() || replay->target.epoch == 0 ||
++      replay->target.generation == 0 || replay->target.revision == 0 ||
++      replay->target.epoch != replay->document_epoch ||
++      (replay->has_source &&
++       (replay->source.epoch == 0 || replay->source.generation == 0 ||
++        replay->source.revision == 0)) ||
++      (!replay->has_source && replay->source_deleted) ||
++      (replay->operation == MutationOperation::kPatch &&
++       replay->coordinate_system != "byte" &&
++      replay->coordinate_system != "char" &&
++      replay->coordinate_system != "document") ||
++      (replay->operation == MutationOperation::kPatch &&
++       replay->request_start > replay->request_end) ||
++      (replay->has_expected_epoch &&
++       replay->expected_epoch != replay->document_epoch) ||
++      (replay->has_expected_generation && replay->expected_generation == 0)) {
++    return false;
++  }
++  return true;
++}
++
+ struct DocumentState {
+   bool deleted = false;
+   uint64_t epoch = 1;
+@@ -755,6 +936,15 @@ struct DocumentState {
+   StateIdentity rebase_publication_source;
+ };
+ 
++StateIdentity IdentityOf(const DocumentState& state) {
++  StateIdentity identity;
++  identity.epoch = state.epoch;
++  identity.generation = state.generation;
++  identity.revision = state.revision;
++  identity.hash = state.latest_hash;
++  return identity;
++}
++
+ void EncodePatch(const Patch& patch, std::string* out) {
+   out->push_back(static_cast<char>(patch.kind));
+   uint8_t flags = 0;
+@@ -982,8 +1172,95 @@ bool SamePatch(const Patch& a, const Patch& b) {
+          a.replacement == b.replacement && a.request_id == b.request_id;
+ }
+ 
++void AppendOptionalUint(const std::optional<uint64_t>& value,
++                        std::string* material) {
++  material->push_back(static_cast<char>(value.has_value() ? 1 : 0));
++  PutU64(value.value_or(0), material);
++}
++
++void AppendOptionalHash(const std::optional<Hash>& value,
++                        std::string* material) {
++  material->push_back(static_cast<char>(value.has_value() ? 1 : 0));
++  Hash zero{};
++  const Hash& hash = value.has_value() ? *value : zero;
++  material->append(reinterpret_cast<const char*>(hash.data()), hash.size());
++}
++
++Hash PutRequestDigest(const std::string& key, const std::string& content) {
++  std::string material("put\0", 4);
++  PutBytes32(key, &material);
++  const Hash content_hash = Sha256(content);
++  material.append(reinterpret_cast<const char*>(content_hash.data()),
++                  content_hash.size());
++  return Sha256(material);
++}
++
++Hash PatchRequestDigest(const std::string& key, const Patch& patch,
++                        const std::string& coordinate_system,
++                        uint64_t request_start, uint64_t request_end,
++                        const std::optional<Hash>& result_hash) {
++  std::string material("patch\0", 6);
++  PutBytes32(key, &material);
++  material.push_back(static_cast<char>(patch.kind));
++  PutU64(patch.expected_revision, &material);
++  AppendOptionalUint(patch.expected_epoch, &material);
++  AppendOptionalUint(patch.expected_generation, &material);
++  AppendOptionalHash(patch.expected_hash, &material);
++  PutU64(patch.start, &material);
++  PutU64(patch.end, &material);
++  material.push_back(static_cast<char>(patch.has_expected_old ? 1 : 0));
++  const Hash expected_old_hash = Sha256(patch.expected_old);
++  material.append(reinterpret_cast<const char*>(expected_old_hash.data()),
++                  expected_old_hash.size());
++  const Hash replacement_hash = Sha256(patch.replacement);
++  material.append(reinterpret_cast<const char*>(replacement_hash.data()),
++                  replacement_hash.size());
++  PutBytes32(coordinate_system, &material);
++  PutU64(request_start, &material);
++  PutU64(request_end, &material);
++  AppendOptionalHash(result_hash, &material);
++  return Sha256(material);
++}
++
++Hash RebaseRequestDigest(const std::string& key,
++                         const std::optional<uint64_t>& expected_revision,
++                         const std::optional<uint64_t>& expected_epoch,
++                         const std::optional<uint64_t>& expected_generation,
++                         const std::optional<Hash>& expected_hash,
++                         const std::string& reason) {
++  std::string material("rebase\0", 7);
++  PutBytes32(key, &material);
++  AppendOptionalUint(expected_revision, &material);
++  AppendOptionalUint(expected_epoch, &material);
++  AppendOptionalUint(expected_generation, &material);
++  AppendOptionalHash(expected_hash, &material);
++  PutBytes32(reason, &material);
++  return Sha256(material);
++}
++
++Hash DeleteRequestDigest(const std::string& key, uint64_t expected_revision,
++                         const std::optional<uint64_t>& expected_epoch,
++                         const std::optional<Hash>& expected_hash) {
++  std::string material("delete\0", 7);
++  PutBytes32(key, &material);
++  PutU64(expected_revision, &material);
++  AppendOptionalUint(expected_epoch, &material);
++  AppendOptionalHash(expected_hash, &material);
++  return Sha256(material);
++}
++
+ enum class ApplyResult { kApplied, kIdempotent, kConflict, kCorruption };
+ 
++bool LegacyStateContainsRequestId(const DocumentState& state,
++                                  const std::string& request_id) {
++  if (state.last_request_id == request_id) return true;
++  return std::any_of(
++      state.patches.begin(), state.patches.end(),
++      [&request_id](const Patch& patch) {
++        return patch.request_id == request_id;
++      });
++}
++
+ ApplyResult ApplyPatch(const Patch& patch, DocumentState* state,
+                        std::string* message) {
+   if (state->deleted) {
+@@ -1723,6 +2000,101 @@ std::string StateIdentityJson(const DocumentState& state) {
+          ",\"sha256\":" + JsonEscape(HashHex(state.latest_hash)) + "}";
+ }
+ 
++std::string StateIdentityJson(const StateIdentity& identity, bool deleted) {
++  return "{\"deleted\":" + std::string(deleted ? "true" : "false") +
++         ",\"document_epoch\":" + std::to_string(identity.epoch) +
++         ",\"generation\":" + std::to_string(identity.generation) +
++         ",\"revision\":" + std::to_string(identity.revision) +
++         ",\"sha256\":" + JsonEscape(HashHex(identity.hash)) + "}";
++}
++
++std::string MutationJson(const MutationReplay& replay,
++                         const std::string& tenant,
++                         const std::string& document, bool idempotent) {
++  return "{\"doc_id\":" + JsonEscape(document) +
++         ",\"document_epoch\":" +
++         std::to_string(replay.target.epoch) +
++         ",\"generation\":" + std::to_string(replay.target.generation) +
++         ",\"idempotent_replay\":" +
++         std::string(idempotent ? "true" : "false") +
++         ",\"operation\":" +
++         JsonEscape(MutationOperationName(replay.operation)) +
++         ",\"revision\":" + std::to_string(replay.target.revision) +
++         ",\"sha256\":" + JsonEscape(HashHex(replay.target.hash)) +
++         ",\"tenant_id\":" + JsonEscape(tenant) + "}";
++}
++
++std::string MutationReplayKey(const std::string& key, uint64_t epoch,
++                              const std::string& request_id) {
++  std::string material("revkv-idempotency-v1\0", 21);
++  PutBytes32(key, &material);
++  PutU64(epoch, &material);
++  PutBytes32(request_id, &material);
++  return std::string(kMutationReplayPrefix) + HashHex(Sha256(material));
++}
++
++std::string PutMutationReplayKey(const std::string& key,
++                                 const std::string& request_id) {
++  std::string material("revkv-put-idempotency-v1\0", 25);
++  PutBytes32(key, &material);
++  PutBytes32(request_id, &material);
++  return std::string(kPutMutationReplayPrefix) + HashHex(Sha256(material));
++}
++
++std::string LegacyPutQuarantineKey(const std::string& key) {
++  std::string material("revkv-legacy-put-quarantine-v1\0", 31);
++  PutBytes32(key, &material);
++  return std::string(kLegacyPutQuarantinePrefix) + HashHex(Sha256(material));
++}
++
++std::string MutationReplayJson(const MutationReplay& replay) {
++  const std::string patch =
++      replay.operation == MutationOperation::kPatch
++          ? "{\"arm_natural_rebase_after_patch\":" +
++                std::string(replay.arm_natural_rebase_after_patch ? "true"
++                                                                  : "false") +
++                ",\"coordinate_system\":" +
++                JsonEscape(replay.coordinate_system) +
++                ",\"end\":" + std::to_string(replay.request_end) +
++                ",\"expected_content_sha256\":" +
++                (replay.has_expected_hash
++                     ? JsonEscape(HashHex(replay.expected_hash))
++                     : "null") +
++                ",\"expected_epoch\":" +
++                (replay.has_expected_epoch
++                     ? std::to_string(replay.expected_epoch)
++                     : "null") +
++                ",\"expected_generation\":" +
++                (replay.has_expected_generation
++                     ? std::to_string(replay.expected_generation)
++                     : "null") +
++                ",\"expected_old_sha256\":" +
++                (replay.has_expected_old
++                     ? JsonEscape(HashHex(replay.expected_old_hash))
++                     : "null") +
++                ",\"replacement_sha256\":" +
++                JsonEscape(HashHex(replay.replacement_hash)) +
++                ",\"result_sha256\":" +
++                (replay.has_result_hash
++                     ? JsonEscape(HashHex(replay.result_hash))
++                     : "null") +
++                ",\"start\":" + std::to_string(replay.request_start) + "}"
++          : "null";
++  return "{\"document_epoch\":" +
++         std::to_string(replay.document_epoch) +
++         ",\"found\":true,\"operation\":" +
++         JsonEscape(MutationOperationName(replay.operation)) +
++         ",\"patch\":" + patch + ",\"request_digest\":" +
++         JsonEscape(HashHex(replay.request_digest)) +
++         ",\"request_id\":" + JsonEscape(replay.request_id) +
++         ",\"source\":" +
++         (replay.has_source
++              ? StateIdentityJson(replay.source, replay.source_deleted)
++              : "null") +
++         ",\"target\":" +
++         StateIdentityJson(replay.target, replay.target_deleted) + "}";
++}
++
+ std::string MutationOutboxId(const std::string& key, const char* operation,
+                              const std::string& request_id,
+                              const DocumentState& state_identity) {
+@@ -1872,26 +2244,46 @@ class DocumentEngine {
+     const std::string key = DocumentKey(tenant, document);
+     result = RecoverPublicationLocked(key);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    const Hash request_digest = PutRequestDigest(key, content);
++    bool global_replay_handled = false;
++    result = CheckPutMutationReplay(
++        key, request_id, request_digest, tenant, document,
++        &global_replay_handled);
++    if (result.status != REVKV_NATIVE_OK || global_replay_handled) return result;
+     DocumentState prior;
+     bool found = false;
+     result = LoadRaw(key, &prior, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
+-    if (found && !prior.deleted) {
+-      std::string latest;
+-      std::string error;
+-      if (!Materialize(prior, &latest, &error)) {
+-        return Error(REVKV_NATIVE_CORRUPTION, "DOCUMENT_CORRUPTION", error);
+-      }
+-      if (prior.last_request_id == request_id && latest == content) {
+-        return Ok(MutationJson("put", tenant, document, prior, true));
++    if (!found || prior.deleted) {
++      bool legacy_history_unknown = false;
++      result = LoadLegacyPutQuarantine(key, &legacy_history_unknown);
++      if (result.status != REVKV_NATIVE_OK) return result;
++      if (legacy_history_unknown) {
++        return Error(
++            REVKV_NATIVE_CONFLICT, "LEGACY_PUT_HISTORY_QUARANTINED",
++            "this legacy document lost its historical Put request binding; "
++            "row-miss recreation is blocked until an explicit migration or "
++            "recreate-token API is used",
++            "{\"document_epoch\":" +
++                std::to_string(found ? prior.epoch : 0) +
++                ",\"requires_explicit_recreate_migration\":true}");
+       }
++    }
++    const uint64_t document_epoch =
++        found && prior.deleted ? prior.epoch + 1 : (found ? prior.epoch : 1);
++    bool replay_handled = false;
++    result = CheckMutationReplay(
++        key, document_epoch, request_id, MutationOperation::kPut,
++        request_digest, tenant, document, &replay_handled);
++    if (result.status != REVKV_NATIVE_OK || replay_handled) return result;
++    if (found && !prior.deleted) {
+       return Error(REVKV_NATIVE_CONFLICT, "DOCUMENT_ALREADY_EXISTS",
+                    "put_document only creates a missing or deleted document",
+                    "{\"current_revision\":" +
+                        std::to_string(prior.revision) + "}");
+     }
+     DocumentState state;
+-    state.epoch = found ? prior.epoch + 1 : 1;
++    state.epoch = document_epoch;
+     state.revision = 1;
+     state.generation = 1;
+     state.base_revision = 1;
+@@ -1900,8 +2292,19 @@ class DocumentEngine {
+     state.last_request_id = request_id;
+     const std::string outbox_id =
+         MutationOutboxId(key, "put", request_id, state);
++    MutationReplay replay;
++    replay.operation = MutationOperation::kPut;
++    replay.document_epoch = state.epoch;
++    replay.document_key = key;
++    replay.request_id = request_id;
++    replay.request_digest = request_digest;
++    replay.has_source = found;
++    replay.source_deleted = found && prior.deleted;
++    if (found) replay.source = IdentityOf(prior);
++    replay.target = IdentityOf(state);
+     WriteBatch batch;
+     batch.Put(document_cf_, key, EncodeState(state));
++    AppendMutationReplay(&batch, replay);
+     result = AppendMutationOutbox(
+         &batch, outbox_id,
+         MutationOutboxJson(outbox_id, "put", tenant, document, request_id,
+@@ -1957,8 +2360,14 @@ class DocumentEngine {
+       if (result.status != REVKV_NATIVE_OK) return result;
+       patch.has_expected_old = true;
+     }
+-    result = request.OptionalUint("expected_epoch", &patch.expected_epoch);
++    uint64_t required_epoch = 0;
++    result = request.RequireUint("expected_epoch", &required_epoch);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    if (required_epoch == 0) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_DOCUMENT_EPOCH",
++                   "expected_epoch must be positive");
++    }
++    patch.expected_epoch = required_epoch;
+     result = request.OptionalUint("expected_generation", &patch.expected_generation);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     bool arm_natural_rebase_after_patch = false;
+@@ -1983,6 +2392,53 @@ class DocumentEngine {
+     } else {
+       patch.kind = PatchKind::kReplace;
+     }
++    std::optional<std::string> requested_coordinate_system;
++    result = request.OptionalString("request_coordinate_system",
++                                    &requested_coordinate_system);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    const std::string coordinate_system =
++        requested_coordinate_system.value_or("byte");
++    if (coordinate_system != "byte" && coordinate_system != "char" &&
++        coordinate_system != "document") {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT,
++                   "INVALID_REQUEST_COORDINATE_SYSTEM",
++                   "request_coordinate_system must be byte, char, or document");
++    }
++    std::optional<uint64_t> requested_start;
++    std::optional<uint64_t> requested_end;
++    result = request.OptionalUint("request_start", &requested_start);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    result = request.OptionalUint("request_end", &requested_end);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (requested_start.has_value() != requested_end.has_value()) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT,
++                   "INCOMPLETE_REQUEST_COORDINATES",
++                   "request_start and request_end must be supplied together");
++    }
++    uint64_t request_start = coordinate_system == "byte" ? patch.start : 0;
++    uint64_t request_end = coordinate_system == "byte" ? patch.end : 0;
++    if (requested_start.has_value()) {
++      request_start = *requested_start;
++      request_end = *requested_end;
++    }
++    if (request_start > request_end ||
++        (coordinate_system == "char" && !requested_start.has_value())) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT,
++                   "INVALID_REQUEST_COORDINATES",
++                   "request coordinates are incomplete or reversed");
++    }
++    std::optional<std::string> result_hash_text;
++    result = request.OptionalString("result_content_sha256", &result_hash_text);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    std::optional<Hash> result_hash;
++    if (result_hash_text.has_value()) {
++      Hash parsed{};
++      if (!ParseHashHex(*result_hash_text, &parsed)) {
++        return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_SHA256",
++                     "result_content_sha256 must be lowercase hex");
++      }
++      result_hash = parsed;
++    }
+ 
+     std::unique_lock<std::mutex> lock(write_mutex_);
+     std::unique_lock<std::shared_mutex> gate(runtime_->representation_gate);
+@@ -1995,10 +2451,31 @@ class DocumentEngine {
+     bool found = false;
+     result = LoadRaw(key, &state, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    const uint64_t replay_epoch = *patch.expected_epoch;
++    const Hash request_digest = PatchRequestDigest(
++        key, patch, coordinate_system, request_start, request_end, result_hash);
++    bool replay_handled = false;
++    result = CheckMutationReplay(
++        key, replay_epoch, patch.request_id, MutationOperation::kPatch,
++        request_digest, tenant, document, &replay_handled);
++    if (result.status != REVKV_NATIVE_OK || replay_handled) return result;
+     if (!found || state.deleted) {
+       return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
+                    "document does not exist");
+     }
++    if (state.epoch != replay_epoch) {
++      return Error(REVKV_NATIVE_CONFLICT, "PATCH_CONFLICT",
++                   "expected_epoch does not match current epoch",
++                   "{\"current_revision\":" +
++                       std::to_string(state.revision) + "}");
++    }
++    if (state.epoch == replay_epoch &&
++        LegacyStateContainsRequestId(state, patch.request_id)) {
++      return Error(
++          REVKV_NATIVE_CONFLICT, "MUTATION_IDEMPOTENCY_UNVERIFIABLE",
++          "request_id is visible in legacy state without a durable replay "
++          "record; refusing to guess its operation or result");
++    }
+     const DocumentState source = state;
+     std::string message;
+     ApplyResult applied = ApplyPatch(patch, &state, &message);
+@@ -2020,12 +2497,41 @@ class DocumentEngine {
+       state.natural_rebase_source.revision = state.revision;
+       state.natural_rebase_source.hash = state.latest_hash;
+     }
++    if (result_hash.has_value() && state.latest_hash != *result_hash) {
++      return Error(REVKV_NATIVE_CONFLICT, "PATCH_RESULT_CONFLICT",
++                   "result_content_sha256 does not match the patched document");
++    }
+     const std::string outbox_id =
+         MutationOutboxId(key, "patch", patch.request_id, state);
++    MutationReplay replay;
++    replay.operation = MutationOperation::kPatch;
++    replay.document_epoch = state.epoch;
++    replay.document_key = key;
++    replay.request_id = patch.request_id;
++    replay.request_digest = request_digest;
++    replay.has_source = true;
++    replay.source = IdentityOf(source);
++    replay.target = IdentityOf(state);
++    replay.coordinate_system = coordinate_system;
++    replay.request_start = request_start;
++    replay.request_end = request_end;
++    replay.has_expected_old = patch.has_expected_old;
++    replay.expected_old_hash = Sha256(patch.expected_old);
++    replay.replacement_hash = Sha256(patch.replacement);
++    replay.has_result_hash = result_hash.has_value();
++    replay.result_hash = result_hash.value_or(Hash{});
++    replay.arm_natural_rebase_after_patch = arm_natural_rebase_after_patch;
++    replay.has_expected_epoch = patch.expected_epoch.has_value();
++    replay.expected_epoch = patch.expected_epoch.value_or(0);
++    replay.has_expected_generation = patch.expected_generation.has_value();
++    replay.expected_generation = patch.expected_generation.value_or(0);
++    replay.has_expected_hash = patch.expected_hash.has_value();
++    replay.expected_hash = patch.expected_hash.value_or(Hash{});
+     WriteBatch batch;
+     batch.Merge(document_cf_, key,
+                 EncodeOperand(std::vector<Patch>{patch},
+                               arm_natural_rebase_after_patch));
++    AppendMutationReplay(&batch, replay);
+     result = AppendMutationOutbox(
+         &batch, outbox_id,
+         MutationOutboxJson(outbox_id, "patch", tenant, document,
+@@ -2195,8 +2701,14 @@ class DocumentEngine {
+     std::optional<uint64_t> expected_generation;
+     result = request.OptionalUint("expected_revision", &expected_revision);
+     if (result.status != REVKV_NATIVE_OK) return result;
+-    result = request.OptionalUint("expected_epoch", &expected_epoch);
++    uint64_t required_epoch = 0;
++    result = request.RequireUint("expected_epoch", &required_epoch);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    if (required_epoch == 0) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_DOCUMENT_EPOCH",
++                   "expected_epoch must be positive");
++    }
++    expected_epoch = required_epoch;
+     result = request.OptionalUint("expected_generation", &expected_generation);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     std::optional<std::string> expected_hash;
+@@ -2207,6 +2719,16 @@ class DocumentEngine {
+       return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_SHA256",
+                    "expected_content_sha256 must be lowercase hex");
+     }
++    std::optional<Hash> parsed_expected_hash;
++    if (expected_hash.has_value()) parsed_expected_hash = parsed_hash;
++    std::optional<std::string> requested_reason;
++    result = request.OptionalString("reason", &requested_reason);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    const std::string reason = requested_reason.value_or("manual");
++    if (reason.empty()) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "EMPTY_REASON",
++                   "rebase reason must be non-empty");
++    }
+ 
+     std::unique_lock<std::mutex> lock(write_mutex_);
+     std::unique_lock<std::shared_mutex> gate(runtime_->representation_gate);
+@@ -2219,10 +2741,26 @@ class DocumentEngine {
+     bool found = false;
+     result = LoadRaw(key, &state, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    const uint64_t replay_epoch = *expected_epoch;
++    const Hash request_digest = RebaseRequestDigest(
++        key, expected_revision, expected_epoch, expected_generation,
++        parsed_expected_hash, reason);
++    bool replay_handled = false;
++    result = CheckMutationReplay(
++        key, replay_epoch, request_id, MutationOperation::kRebase,
++        request_digest, tenant, document, &replay_handled);
++    if (result.status != REVKV_NATIVE_OK || replay_handled) return result;
+     if (!found || state.deleted) {
+       return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
+                    "document does not exist");
+     }
++    if (state.epoch == replay_epoch &&
++        LegacyStateContainsRequestId(state, request_id)) {
++      return Error(
++          REVKV_NATIVE_CONFLICT, "MUTATION_IDEMPOTENCY_UNVERIFIABLE",
++          "request_id is visible in legacy state without a durable replay "
++          "record; refusing to guess its operation or result");
++    }
+     if ((expected_revision.has_value() && state.revision != *expected_revision) ||
+         (expected_epoch.has_value() && state.epoch != *expected_epoch) ||
+         (expected_generation.has_value() &&
+@@ -2235,9 +2773,6 @@ class DocumentEngine {
+                        ",\"current_revision\":" +
+                        std::to_string(state.revision) + "}");
+     }
+-    if (state.last_request_id == request_id && state.patches.empty()) {
+-      return Ok(MutationJson("rebase", tenant, document, state, true));
+-    }
+     const DocumentState source = state;
+     std::string latest;
+     std::string error;
+@@ -2256,8 +2791,18 @@ class DocumentEngine {
+     state.last_request_id = request_id;
+     const std::string outbox_id =
+         MutationOutboxId(key, "rebase", request_id, state);
++    MutationReplay replay;
++    replay.operation = MutationOperation::kRebase;
++    replay.document_epoch = state.epoch;
++    replay.document_key = key;
++    replay.request_id = request_id;
++    replay.request_digest = request_digest;
++    replay.has_source = true;
++    replay.source = IdentityOf(source);
++    replay.target = IdentityOf(state);
+     WriteBatch batch;
+     batch.Put(document_cf_, key, EncodeState(state));
++    AppendMutationReplay(&batch, replay);
+     result = AppendMutationOutbox(
+         &batch, outbox_id,
+         MutationOutboxJson(outbox_id, "rebase", tenant, document, request_id,
+@@ -2295,8 +2840,14 @@ class DocumentEngine {
+     result = request.RequireUint("expected_revision", &expected_revision);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     std::optional<uint64_t> expected_epoch;
+-    result = request.OptionalUint("expected_epoch", &expected_epoch);
++    uint64_t required_epoch = 0;
++    result = request.RequireUint("expected_epoch", &required_epoch);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    if (required_epoch == 0) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_DOCUMENT_EPOCH",
++                   "expected_epoch must be positive");
++    }
++    expected_epoch = required_epoch;
+     std::optional<std::string> expected_hash;
+     result = request.OptionalString("expected_content_sha256", &expected_hash);
+     if (result.status != REVKV_NATIVE_OK) return result;
+@@ -2305,6 +2856,8 @@ class DocumentEngine {
+       return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_SHA256",
+                    "expected_content_sha256 must be lowercase hex");
+     }
++    std::optional<Hash> parsed_expected_hash;
++    if (expected_hash.has_value()) parsed_expected_hash = parsed_hash;
+     std::unique_lock<std::mutex> lock(write_mutex_);
+     std::unique_lock<std::shared_mutex> gate(runtime_->representation_gate);
+     result = RejectActiveInferenceLease();
+@@ -2316,12 +2869,24 @@ class DocumentEngine {
+     bool found = false;
+     result = LoadRaw(key, &state, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
++    const uint64_t replay_epoch = *expected_epoch;
++    const Hash request_digest = DeleteRequestDigest(
++        key, expected_revision, expected_epoch, parsed_expected_hash);
++    bool replay_handled = false;
++    result = CheckMutationReplay(
++        key, replay_epoch, request_id, MutationOperation::kDelete,
++        request_digest, tenant, document, &replay_handled);
++    if (result.status != REVKV_NATIVE_OK || replay_handled) return result;
+     if (!found) {
+       return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
+                    "document does not exist");
+     }
+-    if (state.deleted && state.last_request_id == request_id) {
+-      return Ok(MutationJson("delete", tenant, document, state, true));
++    if (state.epoch == replay_epoch &&
++        LegacyStateContainsRequestId(state, request_id)) {
++      return Error(
++          REVKV_NATIVE_CONFLICT, "MUTATION_IDEMPOTENCY_UNVERIFIABLE",
++          "request_id is visible in legacy state without a durable replay "
++          "record; refusing to guess its operation or result");
+     }
+     if (state.deleted || state.revision != expected_revision ||
+         (expected_epoch.has_value() && state.epoch != *expected_epoch) ||
+@@ -2345,8 +2910,19 @@ class DocumentEngine {
+     state.last_request_id = request_id;
+     const std::string outbox_id =
+         MutationOutboxId(key, "delete", request_id, state);
++    MutationReplay replay;
++    replay.operation = MutationOperation::kDelete;
++    replay.document_epoch = state.epoch;
++    replay.document_key = key;
++    replay.request_id = request_id;
++    replay.request_digest = request_digest;
++    replay.has_source = true;
++    replay.source = IdentityOf(source);
++    replay.target_deleted = true;
++    replay.target = IdentityOf(state);
+     WriteBatch batch;
+     batch.Put(document_cf_, key, EncodeState(state));
++    AppendMutationReplay(&batch, replay);
+     result = AppendMutationOutbox(
+         &batch, outbox_id,
+         MutationOutboxJson(outbox_id, "delete", tenant, document, request_id,
+@@ -2898,6 +3474,34 @@ class DocumentEngine {
+     return Ok(std::move(json));
+   }
+ 
++  NativeResult MutationReplayLookup(const JsonObject& request) {
++    std::string tenant;
++    std::string document;
++    NativeResult result = RequireIdentity(request, &tenant, &document);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    uint64_t document_epoch = 0;
++    result = request.RequireUint("document_epoch", &document_epoch);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (document_epoch == 0) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_DOCUMENT_EPOCH",
++                   "document_epoch must be positive");
++    }
++    std::string request_id;
++    result = request.RequireString("request_id", &request_id);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (request_id.empty()) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "EMPTY_REQUEST_ID",
++                   "request_id must be non-empty");
++    }
++    std::lock_guard<std::mutex> lock(write_mutex_);
++    MutationReplay replay;
++    bool found = false;
++    result = LoadMutationReplay(DocumentKey(tenant, document), document_epoch,
++                                request_id, &replay, &found);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    return Ok(found ? MutationReplayJson(replay) : "{\"found\":false}");
++  }
++
+  private:
+   DocumentEngine(std::string path, DB* db, ColumnFamilyHandle* default_cf,
+                  ColumnFamilyHandle* document_cf,
+@@ -2919,6 +3523,7 @@ class DocumentEngine {
+     std::string encoded;
+     Status status = db_->Get(ReadOptions(), format_guard_cf_, key, &encoded);
+     bool publish_current = status.IsNotFound();
++    bool migrate_legacy_put_history = status.IsNotFound();
+     if (!publish_current && !status.ok()) {
+       return StatusError(status, "format guard read");
+     }
+@@ -2953,11 +3558,25 @@ class DocumentEngine {
+       publish_current =
+           guard.minimum_reader_operand_version < kPatchOperandVersion ||
+           guard.writer_version < kWriterVersion;
++      migrate_legacy_put_history = guard.writer_version < kWriterVersion;
+     }
+     if (publish_current) {
++      WriteBatch migration_and_guard;
++      if (migrate_legacy_put_history) {
++        NativeResult migration =
++            MigrateLegacyPutHistory(&migration_and_guard);
++        if (migration.status != REVKV_NATIVE_OK) return migration;
++        const char* crash_before_commit = std::getenv(
++            "REVKV_NATIVE_TEST_ONLY_CRASH_BEFORE_LEGACY_PUT_MIGRATION_COMMIT");
++        if (crash_before_commit != nullptr &&
++            std::string(crash_before_commit) == "1") {
++          std::_Exit(87);
++        }
++      }
++      migration_and_guard.Put(format_guard_cf_, key, EncodeFormatGuard());
+       WriteOptions options;
+       options.sync = true;
+-      status = db_->Put(options, format_guard_cf_, key, EncodeFormatGuard());
++      status = db_->Write(options, &migration_and_guard);
+       if (!status.ok()) return StatusError(status, "format guard publish");
+     }
+     return Ok("{\"forward_only\":true,"
+@@ -2969,6 +3588,100 @@ class DocumentEngine {
+               "}");
+   }
+ 
++  NativeResult MigrateLegacyPutHistory(WriteBatch* migration_and_guard) {
++    std::unique_ptr<Iterator> iterator(
++        db_->NewIterator(ReadOptions(), document_cf_));
++    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
++      const std::string key = iterator->key().ToString();
++      DocumentState state;
++      if (!DecodeState(iterator->value(), &state)) {
++        return Error(REVKV_NATIVE_CORRUPTION,
++                     "LEGACY_PUT_MIGRATION_CORRUPTION",
++                     "legacy document state cannot be decoded during the "
++                     "writer-format migration");
++      }
++      const bool pristine_put =
++          !state.deleted && state.epoch >= 1 && state.revision == 1 &&
++          state.generation == 1 && state.base_revision == 1 &&
++          state.patches.empty() && !state.last_request_id.empty();
++      if (pristine_put) {
++        const Hash materialized_hash = Sha256(state.base);
++        if (materialized_hash != state.latest_hash) {
++          return Error(REVKV_NATIVE_CORRUPTION,
++                       "LEGACY_PUT_MIGRATION_HASH_MISMATCH",
++                       "pristine legacy Put bytes do not match the persisted "
++                       "document hash");
++        }
++        MutationReplay replay;
++        replay.operation = MutationOperation::kPut;
++        replay.document_epoch = state.epoch;
++        replay.document_key = key;
++        replay.request_id = state.last_request_id;
++        replay.request_digest = PutRequestDigest(key, state.base);
++        replay.target = IdentityOf(state);
++
++        MutationReplay put_record;
++        MutationReplay epoch_record;
++        bool put_found = false;
++        bool epoch_found = false;
++        NativeResult result = LoadPutMutationReplay(
++            key, replay.request_id, &put_record, &put_found);
++        if (result.status != REVKV_NATIVE_OK) return result;
++        result = LoadMutationReplay(key, replay.document_epoch,
++                                    replay.request_id, &epoch_record,
++                                    &epoch_found);
++        if (result.status != REVKV_NATIVE_OK) return result;
++        if (put_found != epoch_found) {
++          return Error(REVKV_NATIVE_CORRUPTION,
++                       "LEGACY_PUT_MIGRATION_PARTIAL_REPLAY",
++                       "legacy Put replay indexes are not an atomic pair");
++        }
++        if (put_found &&
++            (put_record.request_digest != replay.request_digest ||
++             put_record.document_epoch != replay.document_epoch ||
++             put_record.target.epoch != replay.target.epoch ||
++             put_record.target.generation != replay.target.generation ||
++             put_record.target.revision != replay.target.revision ||
++             put_record.target.hash != replay.target.hash ||
++             put_record.target_deleted ||
++             epoch_record.operation != MutationOperation::kPut ||
++             epoch_record.request_digest != replay.request_digest ||
++             epoch_record.target.epoch != replay.target.epoch ||
++             epoch_record.target.generation != replay.target.generation ||
++             epoch_record.target.revision != replay.target.revision ||
++             epoch_record.target.hash != replay.target.hash ||
++             epoch_record.target_deleted)) {
++          return Error(REVKV_NATIVE_CORRUPTION,
++                       "LEGACY_PUT_MIGRATION_REPLAY_CONFLICT",
++                       "existing replay rows disagree with the inferable "
++                       "legacy Put binding");
++        }
++        AppendMutationReplay(migration_and_guard, replay);
++      }
++
++      // Only epoch-1 pristine state retains enough v3 information to prove
++      // that no older Put request ID was overwritten.  Every other legacy
++      // history is document-wide quarantined: exact inferred current retries
++      // may still use P:, but a row-miss Put cannot silently create a new
++      // epoch after Delete.
++      if (!pristine_put || state.epoch != 1) {
++        bool quarantine_found = false;
++        NativeResult result =
++            LoadLegacyPutQuarantine(key, &quarantine_found);
++        if (result.status != REVKV_NATIVE_OK) return result;
++        (void)quarantine_found;
++        migration_and_guard->Put(
++            owner_cf_, LegacyPutQuarantineKey(key),
++            std::string(kLegacyPutQuarantineMagic,
++                        sizeof(kLegacyPutQuarantineMagic) - 1));
++      }
++    }
++    if (!iterator->status().ok()) {
++      return StatusError(iterator->status(), "legacy document scan");
++    }
++    return Ok("{}");
++  }
++
+   NativeResult AppendMutationOutbox(WriteBatch* batch,
+                                     const std::string& outbox_id,
+                                     const std::string& outbox_json) {
+@@ -2994,6 +3707,152 @@ class DocumentEngine {
+     return Ok("{}");
+   }
+ 
++  NativeResult LoadMutationReplay(const std::string& key,
++                                  uint64_t document_epoch,
++                                  const std::string& request_id,
++                                  MutationReplay* replay, bool* found) {
++    const std::string replay_key =
++        MutationReplayKey(key, document_epoch, request_id);
++    std::string encoded;
++    Status status = db_->Get(ReadOptions(), owner_cf_, replay_key, &encoded);
++    if (status.IsNotFound()) {
++      *found = false;
++      return Ok("{}");
++    }
++    if (!status.ok()) return StatusError(status, "mutation replay read");
++    if (!DecodeMutationReplay(Slice(encoded), replay) ||
++        replay->document_key != key ||
++        replay->document_epoch != document_epoch ||
++        replay->request_id != request_id) {
++      return Error(REVKV_NATIVE_CORRUPTION, "MUTATION_REPLAY_CORRUPTION",
++                   "durable mutation replay record is malformed or misplaced",
++                   "{\"record_key\":" + JsonEscape(replay_key) + "}");
++    }
++    *found = true;
++    return Ok("{}");
++  }
++
++  NativeResult LoadPutMutationReplay(const std::string& key,
++                                     const std::string& request_id,
++                                     MutationReplay* replay, bool* found) {
++    const std::string replay_key = PutMutationReplayKey(key, request_id);
++    std::string encoded;
++    Status status = db_->Get(ReadOptions(), owner_cf_, replay_key, &encoded);
++    if (status.IsNotFound()) {
++      *found = false;
++      return Ok("{}");
++    }
++    if (!status.ok()) return StatusError(status, "put mutation replay read");
++    if (!DecodeMutationReplay(Slice(encoded), replay) ||
++        replay->operation != MutationOperation::kPut ||
++        replay->document_key != key || replay->request_id != request_id) {
++      return Error(REVKV_NATIVE_CORRUPTION, "MUTATION_REPLAY_CORRUPTION",
++                   "durable document-wide Put replay record is malformed or "
++                   "misplaced",
++                   "{\"record_key\":" + JsonEscape(replay_key) + "}");
++    }
++    *found = true;
++    return Ok("{}");
++  }
++
++  NativeResult LoadLegacyPutQuarantine(const std::string& key,
++                                       bool* found) {
++    const std::string quarantine_key = LegacyPutQuarantineKey(key);
++    std::string encoded;
++    Status status =
++        db_->Get(ReadOptions(), owner_cf_, quarantine_key, &encoded);
++    if (status.IsNotFound()) {
++      *found = false;
++      return Ok("{}");
++    }
++    if (!status.ok()) {
++      return StatusError(status, "legacy Put quarantine read");
++    }
++    if (encoded != std::string(kLegacyPutQuarantineMagic,
++                               sizeof(kLegacyPutQuarantineMagic) - 1)) {
++      return Error(REVKV_NATIVE_CORRUPTION,
++                   "LEGACY_PUT_QUARANTINE_CORRUPTION",
++                   "legacy Put quarantine marker is malformed",
++                   "{\"record_key\":" + JsonEscape(quarantine_key) + "}");
++    }
++    *found = true;
++    return Ok("{}");
++  }
++
++  NativeResult CheckMutationReplay(const std::string& key,
++                                   uint64_t document_epoch,
++                                   const std::string& request_id,
++                                   MutationOperation operation,
++                                   const Hash& request_digest,
++                                   const std::string& tenant,
++                                   const std::string& document,
++                                   bool* handled) {
++    MutationReplay replay;
++    bool found = false;
++    NativeResult result = LoadMutationReplay(
++        key, document_epoch, request_id, &replay, &found);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (!found) {
++      *handled = false;
++      return Ok("{}");
++    }
++    *handled = true;
++    if (replay.operation != operation ||
++        replay.request_digest != request_digest) {
++      return Error(
++          REVKV_NATIVE_CONFLICT, "MUTATION_IDEMPOTENCY_CONFLICT",
++          "request_id is already bound to a different mutation payload",
++          "{\"bound_operation\":" +
++              JsonEscape(MutationOperationName(replay.operation)) +
++              ",\"document_epoch\":" +
++              std::to_string(document_epoch) + ",\"request_id\":" +
++              JsonEscape(request_id) + "}");
++    }
++    return Ok(MutationJson(replay, tenant, document, true));
++  }
++
++  NativeResult CheckPutMutationReplay(const std::string& key,
++                                      const std::string& request_id,
++                                      const Hash& request_digest,
++                                      const std::string& tenant,
++                                      const std::string& document,
++                                      bool* handled) {
++    MutationReplay replay;
++    bool found = false;
++    NativeResult result =
++        LoadPutMutationReplay(key, request_id, &replay, &found);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (!found) {
++      *handled = false;
++      return Ok("{}");
++    }
++    *handled = true;
++    if (replay.request_digest != request_digest) {
++      return Error(
++          REVKV_NATIVE_CONFLICT, "MUTATION_IDEMPOTENCY_CONFLICT",
++          "Put request_id is permanently bound to a different document "
++          "payload",
++          "{\"bound_operation\":\"put\",\"document_epoch\":" +
++              std::to_string(replay.document_epoch) + ",\"request_id\":" +
++              JsonEscape(request_id) + "}");
++    }
++    return Ok(MutationJson(replay, tenant, document, true));
++  }
++
++  void AppendMutationReplay(WriteBatch* batch,
++                            const MutationReplay& replay) {
++    const std::string encoded = EncodeMutationReplay(replay);
++    batch->Put(owner_cf_,
++               MutationReplayKey(replay.document_key,
++                                 replay.document_epoch, replay.request_id),
++               encoded);
++    if (replay.operation == MutationOperation::kPut) {
++      batch->Put(owner_cf_,
++                 PutMutationReplayKey(replay.document_key, replay.request_id),
++                 encoded);
++    }
++  }
++
+   NativeResult RecoverPublicationLocked(const std::string& key) {
+     DocumentState state;
+     bool found = false;
+@@ -3285,6 +4144,16 @@ int revkv_native_patch(RevKVNativeHandle* handle, const uint8_t* request,
+                          });
+ }
+ 
++int revkv_native_mutation_replay(RevKVNativeHandle* handle,
++                                 const uint8_t* request, size_t request_len,
++                                 RevKVNativeBuffer* result) {
++  return HandleOperation(
++      handle, request, request_len, result, "mutation_replay",
++      [](DocumentEngine& engine, const JsonObject& parsed) {
++        return engine.MutationReplayLookup(parsed);
++      });
++}
++
+ int revkv_native_get_latest(RevKVNativeHandle* handle, const uint8_t* request,
+                             size_t request_len, RevKVNativeBuffer* result) {
+   return HandleOperation(handle, request, request_len, result, "get_latest",

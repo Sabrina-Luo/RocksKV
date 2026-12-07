@@ -1,0 +1,571 @@
+From 0000000000000000000000000000000000000014 Mon Sep 17 00:00:00 2001
+From: RocksKV Engineering <rocks-kv@example.invalid>
+Date: Mon, 16 Nov 2026 18:00:00 +0800
+Subject: [PATCH] revkv: derive folded updates from native patch intervals
+
+Replace paragraph and whole-range coalescing with a UTF-8-safe piece map over
+the authoritative Base and ordered Patch chain. Distant edits remain separate,
+repeat overwrites collapse to one current value, restored Base values vanish,
+and ambiguous bounded model anchors fail closed. Export deterministic geometry
+and redundancy counters with the verified reconstruction oracle.
+
+---
+ utilities/revkv_document/revkv_document.cc | 000 +++++++++++++++++++----------
+ 1 file changed
+
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -1181,6 +1181,8 @@
+   uint64_t logical_revision_count = 0;
+   uint64_t compound_revision_count = 0;
+   uint64_t hunk_count = 0;
++  uint64_t history_removed_bytes = 0;
++  uint64_t history_replacement_bytes = 0;
+   uint64_t ordered_patch_serializations = 0;
+   bool ordered_json_requested = false;
+   bool overlay_requested = false;
+@@ -1416,6 +1418,8 @@
+   projection->logical_revision_count = 0;
+   projection->compound_revision_count = 0;
+   projection->hunk_count = 0;
++  projection->history_removed_bytes = 0;
++  projection->history_replacement_bytes = 0;
+   projection->ordered_patch_serializations = 0;
+   projection->ordered_json_requested = build_ordered_json;
+   projection->overlay_requested = build_latest_blocks;
+@@ -1460,6 +1464,8 @@
+             ",\"start_byte\":" + std::to_string(patch.start) + "}";
+         ++projection->ordered_patch_serializations;
+       }
++      projection->history_removed_bytes += patch.end - patch.start;
++      projection->history_replacement_bytes += patch.replacement.size();
+     }
+     if (build_latest_blocks) {
+       // Original-snapshot coordinates remain valid when the group is replayed
+@@ -2520,6 +2526,10 @@
+          ",\"generation\":" + std::to_string(state.generation) +
+          ",\"history_metrics\":{\"compound_revision_count\":" +
+          std::to_string(projection.compound_revision_count) +
++         ",\"history_removed_bytes\":" +
++         std::to_string(projection.history_removed_bytes) +
++         ",\"history_replacement_bytes\":" +
++         std::to_string(projection.history_replacement_bytes) +
+          ",\"hunk_count\":" + std::to_string(projection.hunk_count) +
+          ",\"logical_revision_count\":" +
+          std::to_string(projection.logical_revision_count) + "}" +
+@@ -2636,10 +2646,38 @@
+   std::string context_before;
+   std::string context_after;
+   uint64_t effective_revision = 0;
++  uint64_t overwrite_depth = 0;
++  bool anchor_unique = false;
++  bool location_context_expanded = false;
+   std::string granularity;
+   std::string block_id;
+ };
+ 
++struct FoldedDiagnostics {
++  uint64_t effective_expected_base_bytes = 0;
++  uint64_t effective_current_bytes = 0;
++  uint64_t anchor_bytes = 0;
++  uint64_t location_context_expansion_count = 0;
++  uint64_t unresolved_anchor_count = 0;
++  uint64_t max_overwrite_depth = 0;
++  bool whole_base_range = false;
++  std::string failure_code;
++  std::string failure_reason;
++};
++
++struct FoldPiece {
++  bool from_base = false;
++  size_t base_start = 0;
++  size_t base_end = 0;
++  std::string current;
++  uint64_t latest_revision = 0;
++  uint64_t overwrite_depth = 0;
++
++  size_t size() const {
++    return from_base ? base_end - base_start : current.size();
++  }
++};
++
+ size_t Utf8Floor(const std::string& value, size_t offset) {
+   offset = std::min(offset, value.size());
+   while (offset != 0 && !IsUtf8Boundary(value, offset)) --offset;
+@@ -2672,50 +2710,152 @@
+   }
+ }
+ 
+-bool BuildCoalescedFoldedUpdate(const DocumentState& state,
+-                                const ReadProjection& projection,
+-                                std::vector<FoldedUpdate>* updates) {
+-  if (state.base == projection.latest) return true;
++size_t SplitFoldPiecesAt(std::vector<FoldPiece>* pieces, size_t offset) {
++  size_t cursor = 0;
++  for (size_t index = 0; index < pieces->size(); ++index) {
++    FoldPiece& piece = (*pieces)[index];
++    const size_t end = cursor + piece.size();
++    if (offset == cursor) return index;
++    if (offset == end) return index + 1;
++    if (offset < end) {
++      const size_t local = offset - cursor;
++      FoldPiece right = piece;
++      if (piece.from_base) {
++        right.base_start = piece.base_start + local;
++        piece.base_end = right.base_start;
++      } else {
++        right.current = piece.current.substr(local);
++        piece.current.resize(local);
++      }
++      pieces->insert(pieces->begin() + static_cast<std::ptrdiff_t>(index + 1),
++                     std::move(right));
++      return index + 1;
++    }
++    cursor = end;
++  }
++  return offset == cursor ? pieces->size() : std::numeric_limits<size_t>::max();
++}
++
++bool ApplyPatchToFoldPieces(const Patch& patch,
++                            std::vector<FoldPiece>* pieces) {
++  const size_t begin = SplitFoldPiecesAt(pieces, patch.start);
++  const size_t end = SplitFoldPiecesAt(pieces, patch.end);
++  if (begin == std::numeric_limits<size_t>::max() ||
++      end == std::numeric_limits<size_t>::max() || begin > end) {
++    return false;
++  }
++  uint64_t overwrite_depth = 0;
++  for (size_t index = begin; index < end; ++index) {
++    overwrite_depth =
++        std::max(overwrite_depth, (*pieces)[index].overwrite_depth);
++  }
++  pieces->erase(pieces->begin() + static_cast<std::ptrdiff_t>(begin),
++                pieces->begin() + static_cast<std::ptrdiff_t>(end));
++  if (!patch.replacement.empty()) {
++    FoldPiece replacement;
++    replacement.current = patch.replacement;
++    replacement.latest_revision = patch.expected_revision + 1;
++    replacement.overwrite_depth = overwrite_depth + 1;
++    pieces->insert(pieces->begin() + static_cast<std::ptrdiff_t>(begin),
++                   std::move(replacement));
++  }
++  return true;
++}
++
++std::string MaterializeFoldPieces(const std::string& base,
++                                  const std::vector<FoldPiece>& pieces) {
++  std::string current;
++  for (const FoldPiece& piece : pieces) {
++    if (piece.from_base) {
++      current.append(base, piece.base_start, piece.base_end - piece.base_start);
++    } else {
++      current.append(piece.current);
++    }
++  }
++  return current;
++}
++
++bool OccursExactlyOnce(const std::string& haystack,
++                       const std::string& needle) {
++  if (needle.empty()) return false;
++  const size_t first = haystack.find(needle);
++  return first != std::string::npos &&
++         haystack.find(needle, first + 1) == std::string::npos;
++}
++
++bool AttachFoldedLocationContext(const std::string& base,
++                                 FoldedUpdate* update) {
++  constexpr size_t kInitialContext = 48;
++  constexpr size_t kMaximumContext = 512;
++  for (size_t context = kInitialContext; context <= kMaximumContext;
++       context += 32) {
++    const size_t before_start = Utf8Ceil(
++        base, update->base_start > context ? update->base_start - context : 0);
++    const size_t after_end = Utf8Floor(
++        base, std::min(base.size(), update->base_end + context));
++    const std::string location =
++        base.substr(before_start, after_end - before_start);
++    if (!OccursExactlyOnce(base, location)) continue;
++    update->context_before =
++        base.substr(before_start, update->base_start - before_start);
++    update->context_after =
++        base.substr(update->base_end, after_end - update->base_end);
++    update->anchor_unique = true;
++    update->location_context_expanded = context > kInitialContext;
++    return true;
++  }
++  return false;
++}
++
++bool AppendMinimalFoldedUpdate(const DocumentState& state, size_t base_start,
++                               size_t base_end, std::string current,
++                               uint64_t effective_revision,
++                               uint64_t overwrite_depth,
++                               std::vector<FoldedUpdate>* updates,
++                               FoldedDiagnostics* diagnostics) {
++  std::string expected = state.base.substr(base_start, base_end - base_start);
+   size_t prefix = 0;
+   size_t suffix = 0;
+-  CommonUtf8Edges(state.base, projection.latest, &prefix, &suffix);
+-  const size_t base_changed = state.base.size() - prefix - suffix;
+-  const size_t current_changed = projection.latest.size() - prefix - suffix;
++  CommonUtf8Edges(expected, current, &prefix, &suffix);
++  const size_t expected_changed = expected.size() - prefix - suffix;
++  const size_t current_changed = current.size() - prefix - suffix;
++  if (expected_changed == 0 && current_changed == 0) return true;
+ 
+   FoldedUpdate update;
+-  update.base_start = prefix;
+-  update.base_end = state.base.size() - suffix;
+-  update.expected_base = state.base.substr(prefix, base_changed);
+-  update.current = projection.latest.substr(prefix, current_changed);
+-  const size_t changed_total = base_changed + current_changed;
+-  // CommonUtf8Edges already removed the unchanged edges, so comparing the
+-  // changed bytes with the remaining span would always classify a tiny edit
+-  // as a paragraph.  Preserve bounded field context for small coalesced edits
+-  // and reserve PARAGRAPH for genuinely large replacements.
+-  const bool paragraph = changed_total > 2048;
+-  update.granularity = paragraph
+-                           ? "PARAGRAPH"
+-                           : (changed_total <= 512 ? "EXACT_WITH_CONTEXT"
+-                                                   : "EXACT_FRAGMENT");
+-  // Coalescing several distant edits can make the changed interval a large
+-  // PARAGRAPH even when its first changed byte is in the middle of a field,
+-  // e.g. immediately after the unchanged "torch." prefix.  The model-facing
+-  // current region must retain that bounded unchanged context for every
+-  // coalesced granularity; otherwise the byte oracle passes while the latest
+-  // fact is rendered as an incomplete identifier.
+-  const size_t before_start =
+-      Utf8Ceil(state.base, prefix > 96 ? prefix - 96 : 0);
+-  const size_t after_start = state.base.size() - suffix;
+-  const size_t after_end = Utf8Floor(
+-      state.base,
+-      std::min(state.base.size(), after_start + static_cast<size_t>(96)));
+-  update.context_before =
+-      state.base.substr(before_start, prefix - before_start);
+-  update.context_after =
+-      state.base.substr(after_start, after_end - after_start);
+-  update.effective_revision = state.revision;
+-  update.block_id = ProjectionBlockId(state, projection.blocks.size(),
++  update.base_start = base_start + prefix;
++  update.base_end = base_end - suffix;
++  update.expected_base = expected.substr(prefix, expected_changed);
++  update.current = current.substr(prefix, current_changed);
++  // A deletion can leave no literal piece in the interval map.  In that case
++  // there is no replacement piece from which to recover provenance, even
++  // though the missing Base interval is still an effective update.  Keep the
++  // span inside the authenticated Patch chain and mark it as one overwrite;
++  // the byte oracle, rather than this diagnostic ordinal, remains the source
++  // of reconstruction truth.
++  update.effective_revision =
++      effective_revision > state.base_revision ? effective_revision
++                                                : state.revision;
++  update.overwrite_depth = std::max<uint64_t>(1, overwrite_depth);
++  update.granularity = expected_changed + current_changed <= 512
++                           ? "EXACT_WITH_CONTEXT"
++                           : "EXACT_FRAGMENT";
++  update.block_id = ProjectionBlockId(state, updates->size(),
+                                       update.base_start, update.base_end);
++  if (!AttachFoldedLocationContext(state.base, &update)) {
++    ++diagnostics->unresolved_anchor_count;
++    diagnostics->failure_code = "FOLDED_LOCATION_ANCHOR_AMBIGUOUS";
++    diagnostics->failure_reason =
++        "bounded Base context does not uniquely identify an effective span";
++    return false;
++  }
++  diagnostics->effective_expected_base_bytes += update.expected_base.size();
++  diagnostics->effective_current_bytes += update.current.size();
++  diagnostics->anchor_bytes +=
++      update.context_before.size() + update.context_after.size();
++  diagnostics->location_context_expansion_count +=
++      update.location_context_expanded ? 1 : 0;
++  diagnostics->max_overwrite_depth =
++      std::max(diagnostics->max_overwrite_depth, update.overwrite_depth);
+   updates->push_back(std::move(update));
+   return true;
+ }
+@@ -2723,66 +2863,84 @@
+ bool BuildFoldedUpdates(const DocumentState& state,
+                         const ReadProjection& projection,
+                         std::vector<FoldedUpdate>* updates,
++                        FoldedDiagnostics* diagnostics,
+                         std::string* reconstructed) {
+   updates->clear();
++  *diagnostics = FoldedDiagnostics{};
+   reconstructed->clear();
+-  if (!projection.overlay_supported) {
+-    if (!BuildCoalescedFoldedUpdate(state, projection, updates)) return false;
+-  } else {
+-    for (const ProjectionBlock& block : projection.blocks) {
+-      if (!block.affected) continue;
+-      const std::string base = state.base.substr(
+-          block.base_start, block.base_end - block.base_start);
+-      const std::string current = projection.latest.substr(
+-          block.current_start, block.current_end - block.current_start);
+-      if (base == current) continue;
+-      size_t prefix = 0;
+-      size_t suffix = 0;
+-      CommonUtf8Edges(base, current, &prefix, &suffix);
+-      const size_t base_changed = base.size() - prefix - suffix;
+-      const size_t current_changed = current.size() - prefix - suffix;
+-      FoldedUpdate update;
+-      const size_t changed_total = base_changed + current_changed;
+-      const size_t block_total = base.size() + current.size();
+-      const bool paragraph = changed_total > 2048 ||
+-                             (block_total != 0 && changed_total * 5 > block_total * 3);
+-      if (paragraph) {
+-        update.base_start = block.base_start;
+-        update.base_end = block.base_end;
+-        update.expected_base = base;
+-        update.current = current;
+-        update.granularity = "PARAGRAPH";
+-      } else {
+-        update.base_start = block.base_start + prefix;
+-        update.base_end = block.base_end - suffix;
+-        update.expected_base = base.substr(prefix, base_changed);
+-        update.current = current.substr(prefix, current_changed);
+-        // A medium-sized folded span can combine several nearby effective
+-        // changes while starting in the middle of a semantic field (for
+-        // example the unchanged "3." prefix of a firmware version).  Keep a
+-        // bounded UTF-8-safe label context for these spans; otherwise the byte
+-        // oracle is correct but the model-facing update can be semantically
+-        // anonymous.  Larger fragments still avoid copying broad context.
+-        update.granularity = changed_total <= 512 ? "EXACT_WITH_CONTEXT"
+-                                                  : "EXACT_FRAGMENT";
+-        if (update.granularity == "EXACT_WITH_CONTEXT") {
+-          const size_t before_start =
+-              Utf8Ceil(base, prefix > 96 ? prefix - 96 : 0);
+-          const size_t after_start = base.size() - suffix;
+-          const size_t after_end = Utf8Floor(
+-              base,
+-              std::min(base.size(), after_start + static_cast<size_t>(96)));
+-          update.context_before =
+-              base.substr(before_start, prefix - before_start);
+-          update.context_after =
+-              base.substr(after_start, after_end - after_start);
+-        }
++
++  std::vector<FoldPiece> pieces;
++  if (!state.base.empty()) {
++    FoldPiece base;
++    base.from_base = true;
++    base.base_end = state.base.size();
++    base.latest_revision = state.base_revision;
++    pieces.push_back(std::move(base));
++  }
++  size_t patch_index = 0;
++  while (patch_index < state.patches.size()) {
++    std::vector<const Patch*> group;
++    std::string error;
++    if (!CollectCompoundGroup(state.patches, patch_index, &group, &error)) {
++      diagnostics->failure_code = "FOLDED_PATCH_GROUP_INVALID";
++      diagnostics->failure_reason = error;
++      return false;
++    }
++    for (size_t reverse = group.size(); reverse != 0; --reverse) {
++      if (!ApplyPatchToFoldPieces(*group[reverse - 1], &pieces)) {
++        diagnostics->failure_code = "FOLDED_INTERVAL_MAP_INVALID";
++        diagnostics->failure_reason =
++            "Patch coordinates could not be applied to the interval map";
++        return false;
+       }
+-      update.effective_revision = block.latest_revision;
+-      update.block_id = block.block_id;
+-      updates->push_back(std::move(update));
++    }
++    patch_index += group.size();
++  }
++  if (MaterializeFoldPieces(state.base, pieces) != projection.latest) {
++    diagnostics->failure_code = "FOLDED_INTERVAL_MAP_MISMATCH";
++    diagnostics->failure_reason =
++        "the Patch interval map did not reconstruct native latest bytes";
++    return false;
++  }
++
++  size_t base_cursor = 0;
++  std::string pending_current;
++  uint64_t pending_revision = state.base_revision;
++  uint64_t pending_depth = 0;
++  for (const FoldPiece& piece : pieces) {
++    if (!piece.from_base) {
++      pending_current.append(piece.current);
++      pending_revision = std::max(pending_revision, piece.latest_revision);
++      pending_depth = std::max(pending_depth, piece.overwrite_depth);
++      continue;
++    }
++    if (piece.base_start < base_cursor) {
++      diagnostics->failure_code = "FOLDED_BASE_INTERVAL_OVERLAP";
++      diagnostics->failure_reason = "stable Base intervals overlap";
++      return false;
++    }
++    if (piece.base_start != base_cursor || !pending_current.empty()) {
++      if (!AppendMinimalFoldedUpdate(
++              state, base_cursor, piece.base_start, pending_current,
++              pending_revision, pending_depth, updates, diagnostics)) {
++        return false;
++      }
++    }
++    pending_current.clear();
++    pending_revision = state.base_revision;
++    pending_depth = 0;
++    base_cursor = piece.base_end;
++  }
++  if (base_cursor != state.base.size() || !pending_current.empty()) {
++    if (!AppendMinimalFoldedUpdate(state, base_cursor, state.base.size(),
++                                   pending_current, pending_revision,
++                                   pending_depth, updates, diagnostics)) {
++      return false;
+     }
+   }
++  diagnostics->whole_base_range =
++      updates->size() == 1 && updates->front().base_start == 0 &&
++      updates->front().base_end == state.base.size();
+   size_t cursor = 0;
+   for (const FoldedUpdate& update : *updates) {
+     if (update.base_start < cursor || update.base_end < update.base_start ||
+@@ -2797,23 +2955,29 @@
+     cursor = update.base_end;
+   }
+   reconstructed->append(state.base, cursor, state.base.size() - cursor);
+-  return *reconstructed == projection.latest;
++  if (*reconstructed != projection.latest) {
++    diagnostics->failure_code = "FOLDED_RECONSTRUCTION_MISMATCH";
++    diagnostics->failure_reason =
++        "Base plus effective intervals did not reconstruct native latest";
++    return false;
++  }
++  return true;
+ }
+ 
+ std::string FoldedV2Json(const DocumentState& state,
+                          const ReadProjection& projection) {
+   std::vector<FoldedUpdate> updates;
++  FoldedDiagnostics diagnostics;
+   std::string reconstructed;
+-  const bool verified =
+-      BuildFoldedUpdates(state, projection, &updates, &reconstructed);
++  const bool verified = BuildFoldedUpdates(state, projection, &updates,
++                                           &diagnostics, &reconstructed);
+   if (!verified) {
+-    const std::string reason_code =
+-        projection.overlay_supported ? "FOLDED_RECONSTRUCTION_MISMATCH"
+-                                     : projection.unsupported_reason_code;
+-    const std::string reason =
+-        projection.overlay_supported
+-            ? "base plus folded effective updates did not reconstruct latest"
+-            : projection.unsupported_reason;
++    const std::string reason_code = diagnostics.failure_code.empty()
++                                        ? "FOLDED_RECONSTRUCTION_MISMATCH"
++                                        : diagnostics.failure_code;
++    const std::string reason = diagnostics.failure_reason.empty()
++                                   ? "effective intervals did not reconstruct latest"
++                                   : diagnostics.failure_reason;
+     return "{\"effective_updates\":[],\"fallback\":{"
+            "\"reason\":" + JsonEscape(reason) +
+            ",\"reason_code\":" + JsonEscape(reason_code) +
+@@ -2821,11 +2985,26 @@
+            "\"history_semantics\":\"CURRENT_EFFECTIVE_ONLY\","
+            "\"oracle\":{\"reconstructed_sha256\":null,"
+            "\"verified\":false},"
+-           "\"renderer_version\":\"rockskv.folded-updates.v5\"," 
++           "\"renderer_version\":\"rockskv.folded-updates.v6\"," 
+            "\"representation_kind\":\"FOLDED_UPDATES_V2\","
+            "\"status\":\"UNSUPPORTED\","
+-           "\"summary\":{\"effective_update_count\":0,"
+-           "\"folded_bytes\":0}}";
++           "\"summary\":{\"anchor_bytes\":0,"
++           "\"derivation\":\"PATCH_INTERVAL_MAP\","
++           "\"effective_current_bytes\":0,"
++           "\"effective_expected_base_bytes\":0,"
++           "\"effective_update_count\":0,"
++           "\"history_removed_bytes\":" +
++           std::to_string(projection.history_removed_bytes) +
++           ",\"history_replacement_bytes\":" +
++           std::to_string(projection.history_replacement_bytes) +
++           ",\"location_context_expansion_count\":" +
++           std::to_string(diagnostics.location_context_expansion_count) +
++           ",\"ordered_patch_count\":" +
++           std::to_string(projection.hunk_count) +
++           ",\"paragraph_expansion_count\":0,"
++           "\"unresolved_anchor_count\":" +
++           std::to_string(diagnostics.unresolved_anchor_count) +
++           ",\"whole_base_range\":false}}";
+   }
+   std::string encoded = "[";
+   size_t folded_bytes = 0;
+@@ -2834,7 +3013,9 @@
+     const FoldedUpdate& update = updates[index];
+     folded_bytes += update.current.size();
+     encoded +=
+-        "{\"base_end_byte\":" + std::to_string(update.base_end) +
++        "{\"anchor_unique\":" +
++        std::string(update.anchor_unique ? "true" : "false") +
++        ",\"base_end_byte\":" + std::to_string(update.base_end) +
+         ",\"base_start_byte\":" + std::to_string(update.base_start) +
+         ",\"block_id\":" + JsonEscape(update.block_id) +
+         ",\"context_after_base64\":" +
+@@ -2846,7 +3027,11 @@
+         std::to_string(update.effective_revision) +
+         ",\"expected_base_base64\":" +
+         JsonEscape(Base64Encode(update.expected_base)) +
+-        ",\"granularity\":" + JsonEscape(update.granularity) + "}";
++        ",\"granularity\":" + JsonEscape(update.granularity) +
++        ",\"location_context_expanded\":" +
++        std::string(update.location_context_expanded ? "true" : "false") +
++        ",\"overwrite_depth\":" +
++        std::to_string(update.overwrite_depth) + "}";
+   }
+   encoded.push_back(']');
+   return "{\"effective_updates\":" + encoded +
+@@ -2855,14 +3040,42 @@
+          "\"oracle\":{\"reconstructed_sha256\":" +
+          JsonEscape(HashHex(Sha256(reconstructed))) +
+          ",\"verified\":true},"
+-         "\"renderer_version\":\"rockskv.folded-updates.v5\"," 
++         "\"renderer_version\":\"rockskv.folded-updates.v6\"," 
+          "\"representation_kind\":\"FOLDED_UPDATES_V2\","
+          "\"status\":\"SUPPORTED\","
+-         "\"summary\":{\"derivation\":" +
+-         JsonEscape(projection.overlay_supported ? "BLOCK_OVERLAY"
+-                                                 : "COALESCED_BASE_DIFF") +
++         "\"summary\":{\"anchor_bytes\":" +
++         std::to_string(diagnostics.anchor_bytes) +
++         ",\"derivation\":\"PATCH_INTERVAL_MAP\","
++         "\"effective_change_bytes\":" +
++         std::to_string(diagnostics.effective_expected_base_bytes +
++                        diagnostics.effective_current_bytes) +
++         ",\"effective_current_bytes\":" +
++         std::to_string(diagnostics.effective_current_bytes) +
++         ",\"effective_expected_base_bytes\":" +
++         std::to_string(diagnostics.effective_expected_base_bytes) +
+          ",\"effective_update_count\":" + std::to_string(updates.size()) +
+-         ",\"folded_bytes\":" + std::to_string(folded_bytes) + "}}";
++         ",\"folded_bytes\":" + std::to_string(folded_bytes) +
++         ",\"historical_mutation_bytes\":" +
++         std::to_string(projection.history_removed_bytes +
++                        projection.history_replacement_bytes) +
++         ",\"history_removed_bytes\":" +
++         std::to_string(projection.history_removed_bytes) +
++         ",\"history_replacement_bytes\":" +
++         std::to_string(projection.history_replacement_bytes) +
++         ",\"location_context_expansion_count\":" +
++         std::to_string(diagnostics.location_context_expansion_count) +
++         ",\"max_overwrite_depth\":" +
++         std::to_string(diagnostics.max_overwrite_depth) +
++         ",\"native_payload_data_bytes\":" +
++         std::to_string(diagnostics.effective_expected_base_bytes +
++                        diagnostics.effective_current_bytes +
++                        diagnostics.anchor_bytes) +
++         ",\"ordered_patch_count\":" +
++         std::to_string(projection.hunk_count) +
++         ",\"paragraph_expansion_count\":0,"
++         "\"unresolved_anchor_count\":0,"
++         "\"whole_base_range\":" +
++         std::string(diagnostics.whole_base_range ? "true" : "false") + "}}";
+ }
+ 
+ std::string ProjectionRepresentationsJson(const std::string& tenant,
+
+-- 
+2.43.0
+

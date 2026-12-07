@@ -1,0 +1,875 @@
+--- a/include/rocksdb/revkv_document_c.h
++++ b/include/rocksdb/revkv_document_c.h
+@@ -67,6 +67,9 @@
+ REVKV_NATIVE_API int revkv_native_get_inference_view(
+     RevKVNativeHandle* handle, const uint8_t* request, size_t request_len,
+     RevKVNativeBuffer* result);
++REVKV_NATIVE_API int revkv_native_get_projection_bundle(
++    RevKVNativeHandle* handle, const uint8_t* request, size_t request_len,
++    RevKVNativeBuffer* result);
+ REVKV_NATIVE_API int revkv_native_begin_inference(
+     RevKVNativeHandle* handle, const uint8_t* request, size_t request_len,
+     RevKVNativeBuffer* result);
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -1133,32 +1133,244 @@
+           ValidStateIdentity(state->rebase_publication_source));
+ }
+ 
+-bool Materialize(const DocumentState& state, std::string* latest,
+-                 std::string* error) {
++struct ProjectionBlock {
++  size_t ordinal = 0;
++  size_t base_start = 0;
++  size_t base_end = 0;
++  size_t current_start = 0;
++  size_t current_end = 0;
++  bool affected = false;
++  uint64_t latest_revision = 0;
++  std::string block_id;
++};
++
++struct ReadProjection {
++  std::string latest;
++  std::string ordered_patches_json;
++  uint64_t patch_replay_steps = 0;
++  uint64_t ordered_patch_serializations = 0;
++  bool ordered_json_requested = false;
++  bool overlay_requested = false;
++  bool overlay_supported = true;
++  size_t unsupported_patch_index = 0;
++  std::string unsupported_reason_code;
++  std::string unsupported_reason;
++  std::vector<ProjectionBlock> blocks;
++};
++
++std::string PatchKindName(PatchKind kind);
++
++std::string ProjectionBlockId(const DocumentState& state, size_t ordinal,
++                              size_t start, size_t end) {
++  std::string material("rocks-kv-latest-block-v1\0", 25);
++  PutU64(state.epoch, &material);
++  PutU64(state.generation, &material);
++  PutU64(state.base_revision, &material);
++  PutU64(static_cast<uint64_t>(ordinal), &material);
++  PutU64(static_cast<uint64_t>(start), &material);
++  PutU64(static_cast<uint64_t>(end), &material);
++  const Hash base_hash = Sha256(state.base.substr(start, end - start));
++  material.append(reinterpret_cast<const char*>(base_hash.data()),
++                  base_hash.size());
++  return "base-" + HashHex(Sha256(material));
++}
++
++void InitializeProjectionBlocks(const DocumentState& state,
++                                ReadProjection* projection) {
++  size_t start = 0;
++  size_t ordinal = 0;
++  while (true) {
++    const size_t delimiter = state.base.find("\n\n", start);
++    const size_t end = delimiter == std::string::npos ? state.base.size()
++                                                      : delimiter;
++    ProjectionBlock block;
++    block.ordinal = ordinal++;
++    block.base_start = block.current_start = start;
++    block.base_end = block.current_end = end;
++    block.latest_revision = state.base_revision;
++    block.block_id = ProjectionBlockId(state, block.ordinal, start, end);
++    projection->blocks.push_back(std::move(block));
++    if (delimiter == std::string::npos) break;
++    start = delimiter + 2;
++  }
++}
++
++void MarkOverlayUnsupported(ReadProjection* projection, size_t patch_index,
++                            const char* reason_code,
++                            const char* reason) {
++  if (!projection->overlay_supported) return;
++  projection->overlay_supported = false;
++  projection->unsupported_patch_index = patch_index;
++  projection->unsupported_reason_code = reason_code;
++  projection->unsupported_reason = reason;
++}
++
++void ObserveOverlayPatch(const Patch& patch, size_t patch_index,
++                         const std::string& current,
++                         ReadProjection* projection) {
++  if (!projection->overlay_supported) return;
++  std::vector<size_t> matches;
++  for (size_t i = 0; i < projection->blocks.size(); ++i) {
++    const ProjectionBlock& block = projection->blocks[i];
++    const bool within = patch.start == patch.end
++                            ? patch.start >= block.current_start &&
++                                  patch.start <= block.current_end
++                            : patch.start >= block.current_start &&
++                                  patch.end <= block.current_end;
++    if (within) matches.push_back(i);
++  }
++  if (matches.size() != 1) {
++    MarkOverlayUnsupported(
++        projection, patch_index,
++        matches.empty() ? "PATCH_TOUCHES_SEPARATOR_OR_CROSSES_BLOCK"
++                        : "AMBIGUOUS_BLOCK_BOUNDARY",
++        matches.empty()
++            ? "patch touches a paragraph separator or crosses base blocks"
++            : "zero-width patch belongs to more than one base block");
++    return;
++  }
++  const size_t block_index = matches.front();
++  ProjectionBlock& block = projection->blocks[block_index];
++  std::string block_content = current.substr(
++      block.current_start, block.current_end - block.current_start);
++  const size_t local_start = static_cast<size_t>(patch.start) -
++                             block.current_start;
++  const size_t local_end = static_cast<size_t>(patch.end) -
++                           block.current_start;
++  block_content.replace(local_start, local_end - local_start,
++                        patch.replacement);
++  if (block_content.find("\n\n") != std::string::npos) {
++    MarkOverlayUnsupported(
++        projection, patch_index, "PATCH_SPLITS_BLOCK",
++        "patch result introduces a paragraph separator inside a base block");
++    return;
++  }
++  const size_t removed = static_cast<size_t>(patch.end - patch.start);
++  const int64_t delta = static_cast<int64_t>(patch.replacement.size()) -
++                        static_cast<int64_t>(removed);
++  block.current_end = static_cast<size_t>(
++      static_cast<int64_t>(block.current_end) + delta);
++  block.affected = true;
++  block.latest_revision = patch.expected_revision + 1;
++  for (size_t i = block_index + 1; i < projection->blocks.size(); ++i) {
++    projection->blocks[i].current_start = static_cast<size_t>(
++        static_cast<int64_t>(projection->blocks[i].current_start) + delta);
++    projection->blocks[i].current_end = static_cast<size_t>(
++        static_cast<int64_t>(projection->blocks[i].current_end) + delta);
++  }
++}
++
++bool ReconstructOverlay(const DocumentState& state,
++                        const ReadProjection& projection,
++                        std::string* reconstructed) {
++  reconstructed->clear();
++  size_t base_cursor = 0;
++  for (const ProjectionBlock& block : projection.blocks) {
++    if (block.base_start < base_cursor || block.base_end < block.base_start ||
++        block.base_end > state.base.size() ||
++        block.current_end < block.current_start ||
++        block.current_end > projection.latest.size()) {
++      return false;
++    }
++    reconstructed->append(state.base, base_cursor,
++                          block.base_start - base_cursor);
++    if (block.affected) {
++      reconstructed->append(projection.latest, block.current_start,
++                            block.current_end - block.current_start);
++    } else {
++      reconstructed->append(state.base, block.base_start,
++                            block.base_end - block.base_start);
++    }
++    base_cursor = block.base_end;
++  }
++  reconstructed->append(state.base, base_cursor,
++                        state.base.size() - base_cursor);
++  return true;
++}
++
++bool BuildReadProjection(const DocumentState& state,
++                         bool build_ordered_json,
++                         bool build_latest_blocks,
++                         ReadProjection* projection, std::string* error) {
+   if (state.deleted) {
+     *error = "document is deleted";
+     return false;
+   }
+-  *latest = state.base;
+-  for (const Patch& patch : state.patches) {
+-    if (patch.start > patch.end || patch.end > latest->size() ||
+-        !IsUtf8Boundary(*latest, patch.start) ||
+-        !IsUtf8Boundary(*latest, patch.end)) {
++  projection->latest = state.base;
++  projection->ordered_patches_json = build_ordered_json ? "[" : "";
++  projection->patch_replay_steps = 0;
++  projection->ordered_patch_serializations = 0;
++  projection->ordered_json_requested = build_ordered_json;
++  projection->overlay_requested = build_latest_blocks;
++  projection->overlay_supported = true;
++  projection->blocks.clear();
++  if (build_latest_blocks) InitializeProjectionBlocks(state, projection);
++  for (size_t patch_index = 0; patch_index < state.patches.size();
++       ++patch_index) {
++    const Patch& patch = state.patches[patch_index];
++    if (patch.start > patch.end || patch.end > projection->latest.size() ||
++        !IsUtf8Boundary(projection->latest, patch.start) ||
++        !IsUtf8Boundary(projection->latest, patch.end)) {
+       *error = "stored patch has invalid UTF-8 byte boundaries";
+       return false;
+     }
+-    latest->replace(static_cast<size_t>(patch.start),
+-                    static_cast<size_t>(patch.end - patch.start),
+-                    patch.replacement);
++    if (build_ordered_json) {
++      if (patch_index != 0) projection->ordered_patches_json.push_back(',');
++      // Capturing the removed preimage, Base64 encoding both payloads, and
++      // escaping JSON is required only by ORDERED.  Materialization, Merge,
++      // compaction, and CPU Rebase must remain a pure validation/replay path.
++      const std::string removed = projection->latest.substr(
++          static_cast<size_t>(patch.start),
++          static_cast<size_t>(patch.end - patch.start));
++      projection->ordered_patches_json +=
++          "{\"end_byte\":" + std::to_string(patch.end) +
++          ",\"expected_revision\":" +
++          std::to_string(patch.expected_revision) + ",\"kind\":" +
++          JsonEscape(PatchKindName(patch.kind)) + ",\"removed_base64\":" +
++          JsonEscape(Base64Encode(removed)) +
++          ",\"replacement_base64\":" +
++          JsonEscape(Base64Encode(patch.replacement)) +
++          ",\"request_id\":" + JsonEscape(patch.request_id) +
++          ",\"start_byte\":" + std::to_string(patch.start) + "}";
++      ++projection->ordered_patch_serializations;
++    }
++    if (build_latest_blocks) {
++      ObserveOverlayPatch(patch, patch_index, projection->latest, projection);
++    }
++    projection->latest.replace(
++        static_cast<size_t>(patch.start),
++        static_cast<size_t>(patch.end - patch.start), patch.replacement);
++    ++projection->patch_replay_steps;
+   }
+-  if (!IsValidUtf8(*latest)) {
++  if (build_ordered_json) projection->ordered_patches_json.push_back(']');
++  if (!IsValidUtf8(projection->latest)) {
+     *error = "stored patches produced invalid UTF-8";
+     return false;
+   }
+-  if (Sha256(*latest) != state.latest_hash) {
++  if (Sha256(projection->latest) != state.latest_hash) {
+     *error = "stored latest_content_hash mismatch";
+     return false;
+   }
++  if (build_latest_blocks && projection->overlay_supported) {
++    std::string reconstructed;
++    if (!ReconstructOverlay(state, *projection, &reconstructed) ||
++        reconstructed != projection->latest) {
++      MarkOverlayUnsupported(
++          projection, state.patches.size(),
++          "OVERLAY_RECONSTRUCTION_MISMATCH",
++          "base plus affected blocks did not reconstruct the latest content");
++    }
++  }
++  return true;
++}
++
++bool Materialize(const DocumentState& state, std::string* latest,
++                 std::string* error) {
++  ReadProjection projection;
++  if (!BuildReadProjection(state, false, false, &projection, error)) {
++    return false;
++  }
++  *latest = std::move(projection.latest);
+   return true;
+ }
+ 
+@@ -1351,6 +1563,15 @@
+   uint64_t dbimpl_read_calls = 0;
+   uint64_t dbimpl_write_calls = 0;
+   uint64_t cpu_rebases = 0;
++  uint64_t projection_bundle_calls = 0;
++  uint64_t projection_bundle_state_decodes = 0;
++  uint64_t projection_bundle_patch_chain_replays = 0;
++  uint64_t projection_bundle_patch_steps = 0;
++  uint64_t projection_bundle_decode_ns = 0;
++  uint64_t projection_bundle_replay_ns = 0;
++  uint64_t projection_bundle_overlay_ns = 0;
++  uint64_t projection_ordered_json_builds = 0;
++  uint64_t projection_ordered_patch_serializations = 0;
+ };
+ 
+ struct CompactionSourceIdentity {
+@@ -1448,6 +1669,23 @@
+   std::unique_lock<std::shared_mutex> gate_;
+ };
+ 
++std::string CompactionInputPrefixJson(const RevKVCompactionRequest& request) {
++  std::string input_file_numbers = "[";
++  for (size_t index = 0; index < request.input_file_numbers.size(); ++index) {
++    if (index != 0) input_file_numbers.push_back(',');
++    input_file_numbers += std::to_string(request.input_file_numbers[index]);
++  }
++  input_file_numbers.push_back(']');
++  // This is a logical CompactionJob input shape, not a claim about physical
++  // device I/O.  File identities, count, aggregate bytes, levels, and key
++  // bounds let cost tooling match KEEP/REBASE opportunities without inferring
++  // equivalence from a size-only SST snapshot.
++  return "\"input_bytes\":" + std::to_string(request.input_bytes) +
++         ",\"input_file_numbers\":" + input_file_numbers +
++         ",\"input_files\":" + std::to_string(request.input_files) +
++         ",\"input_level\":" + std::to_string(request.input_level);
++}
++
+ class DocumentMergeOperator final : public MergeOperator,
+                                     public RevKVCompactionExtension {
+  public:
+@@ -1537,27 +1775,27 @@
+         call->RecordKeep(reason.c_str());
+       }
+     }
++    const std::string input_trace = CompactionInputPrefixJson(request);
+     if (!eligible) {
+       AddTrace(runtime_,
+-               "{\"event\":\"KEEP_JOB\",\"input_files\":" +
+-                   std::to_string(request.input_files) + ",\"job_id\":" +
+-                   std::to_string(request.job_id) + ",\"manual\":" +
++               "{\"event\":\"KEEP_JOB\"," + input_trace +
++                   ",\"job_id\":" +
++                   std::to_string(request.job_id) +
++                   ",\"largest_user_key_base64\":" +
++                   JsonEscape(Base64Encode(request.largest_user_key)) +
++                   ",\"manual\":" +
+                    std::string(request.manual ? "true" : "false") +
+-                   ",\"reason\":" +
+-                   JsonEscape(reason) + "}");
++                   ",\"mode\":" +
++                   JsonEscape(integrated ? "POLICY_WINDOW" : "NATURAL") +
++                   ",\"output_level\":" +
++                   std::to_string(request.output_level) +
++                   ",\"reason\":" + JsonEscape(reason) +
++                   ",\"smallest_user_key_base64\":" +
++                   JsonEscape(Base64Encode(request.smallest_user_key)) + "}");
+     } else {
+-      std::string input_file_numbers = "[";
+-      for (size_t index = 0; index < request.input_file_numbers.size(); ++index) {
+-        if (index != 0) input_file_numbers.push_back(',');
+-        input_file_numbers += std::to_string(request.input_file_numbers[index]);
+-      }
+-      input_file_numbers.push_back(']');
+       AddTrace(runtime_,
+-               "{\"event\":\"CANDIDATE_JOB\",\"input_bytes\":" +
+-                   std::to_string(request.input_bytes) +
+-                   ",\"input_file_numbers\":" + input_file_numbers +
+-                   ",\"input_level\":" +
+-                   std::to_string(request.input_level) + ",\"job_id\":" +
++               "{\"event\":\"CANDIDATE_JOB\"," + input_trace +
++                   ",\"job_id\":" +
+                    std::to_string(request.job_id) +
+                    ",\"largest_user_key_base64\":" +
+                    JsonEscape(Base64Encode(request.largest_user_key)) +
+@@ -1723,12 +1961,25 @@
+     }
+     output_numbers.push_back(']');
+     AddTrace(runtime_,
+-             "{\"event\":" + JsonEscape(finish_event) +
++             "{\"event\":" + JsonEscape(finish_event) + "," +
++                 CompactionInputPrefixJson(concrete.request) +
+                  ",\"job_id\":" + std::to_string(concrete.request.job_id) +
++                 ",\"largest_user_key_base64\":" +
++                 JsonEscape(Base64Encode(concrete.request.largest_user_key)) +
++                 ",\"manual\":" +
++                 std::string(concrete.request.manual ? "true" : "false") +
+                  ",\"materialized\":" + std::to_string(count) +
++                 ",\"mode\":" +
++                 JsonEscape(concrete.call() != nullptr ? "POLICY_WINDOW"
++                                                       : "NATURAL") +
+                  ",\"output_bytes\":" + std::to_string(output_bytes) +
+                  ",\"output_file_numbers\":" + output_numbers +
+-                 ",\"output_files\":" + std::to_string(output_files) + "}");
++                 ",\"output_files\":" + std::to_string(output_files) +
++                 ",\"output_level\":" +
++                 std::to_string(concrete.request.output_level) +
++                 ",\"smallest_user_key_base64\":" +
++                 JsonEscape(Base64Encode(concrete.request.smallest_user_key)) +
++                 "}");
+   }
+ 
+  private:
+@@ -1926,36 +2177,8 @@
+ 
+ std::string InferenceJson(const std::string& tenant,
+                           const std::string& document,
+-                          const DocumentState& state) {
+-  std::string patches = "[";
+-  std::string materialized = state.base;
+-  for (size_t i = 0; i < state.patches.size(); ++i) {
+-    if (i != 0) patches.push_back(',');
+-    const Patch& patch = state.patches[i];
+-    // Materialize() validates this same ordered chain immediately before the
+-    // inference view is built.  Replaying it here captures the authoritative
+-    // preimage selected by each byte-range operation, including callers that
+-    // did not provide optional expected_old bytes.  The model can therefore
+-    // distinguish DELETE from an ambiguous empty replacement without making
+-    // Python a second document authority.
+-    const std::string removed = materialized.substr(
+-        static_cast<size_t>(patch.start),
+-        static_cast<size_t>(patch.end - patch.start));
+-    patches += "{\"end_byte\":" + std::to_string(patch.end) +
+-               ",\"expected_revision\":" +
+-               std::to_string(patch.expected_revision) +
+-               ",\"kind\":" + JsonEscape(PatchKindName(patch.kind)) +
+-               ",\"removed_base64\":" +
+-               JsonEscape(Base64Encode(removed)) +
+-               ",\"replacement_base64\":" +
+-               JsonEscape(Base64Encode(patch.replacement)) +
+-               ",\"request_id\":" + JsonEscape(patch.request_id) +
+-               ",\"start_byte\":" + std::to_string(patch.start) + "}";
+-    materialized.replace(static_cast<size_t>(patch.start),
+-                         static_cast<size_t>(patch.end - patch.start),
+-                         patch.replacement);
+-  }
+-  patches.push_back(']');
++                          const DocumentState& state,
++                          const ReadProjection& projection) {
+   const auto identity_json = [](const StateIdentity& identity) {
+     return "{\"document_epoch\":" + std::to_string(identity.epoch) +
+            ",\"generation\":" + std::to_string(identity.generation) +
+@@ -1984,7 +2207,7 @@
+          ",\"rebase_publication_pending\":" +
+          std::string(state.rebase_publication_pending ? "true" : "false") +
+          "}" +
+-         ",\"ordered_patches\":" + patches +
++         ",\"ordered_patches\":" + projection.ordered_patches_json +
+          ",\"representation_version\":" +
+          std::to_string(kRepresentationVersion) +
+          ",\"revision\":" + std::to_string(state.revision) +
+@@ -1992,6 +2215,138 @@
+          ",\"tenant_id\":" + JsonEscape(tenant) + "}";
+ }
+ 
++std::string ProjectionBlockMapJson(const DocumentState& state,
++                                   const ReadProjection& projection) {
++  std::string blocks = "[";
++  for (size_t i = 0; i < projection.blocks.size(); ++i) {
++    if (i != 0) blocks.push_back(',');
++    const ProjectionBlock& block = projection.blocks[i];
++    const Hash base_hash = Sha256(state.base.substr(
++        block.base_start, block.base_end - block.base_start));
++    blocks += "{\"affected\":";
++    blocks += projection.overlay_supported
++                  ? (block.affected ? "true" : "false")
++                  : "null";
++    blocks += ",\"base_end_byte\":" + std::to_string(block.base_end) +
++              ",\"base_sha256\":" + JsonEscape(HashHex(base_hash)) +
++              ",\"base_start_byte\":" +
++              std::to_string(block.base_start) + ",\"block_id\":" +
++              JsonEscape(block.block_id) + ",\"current_end_byte\":";
++    blocks += projection.overlay_supported
++                  ? std::to_string(block.current_end)
++                  : "null";
++    blocks += ",\"current_start_byte\":";
++    blocks += projection.overlay_supported
++                  ? std::to_string(block.current_start)
++                  : "null";
++    blocks += ",\"ordinal\":" + std::to_string(block.ordinal) + "}";
++  }
++  blocks.push_back(']');
++  return blocks;
++}
++
++std::string LatestBlocksJson(const DocumentState& state,
++                             const ReadProjection& projection) {
++  std::string affected = "[";
++  if (projection.overlay_supported) {
++    bool first = true;
++    for (const ProjectionBlock& block : projection.blocks) {
++      if (!block.affected) continue;
++      if (!first) affected.push_back(',');
++      first = false;
++      const std::string content = projection.latest.substr(
++          block.current_start, block.current_end - block.current_start);
++      affected +=
++          "{\"base_end_byte\":" + std::to_string(block.base_end) +
++          ",\"base_start_byte\":" + std::to_string(block.base_start) +
++          ",\"block_id\":" + JsonEscape(block.block_id) +
++          ",\"content_base64\":" + JsonEscape(Base64Encode(content)) +
++          ",\"current_end_byte\":" +
++          std::to_string(block.current_end) +
++          ",\"current_start_byte\":" +
++          std::to_string(block.current_start) +
++          ",\"latest_revision\":" +
++          std::to_string(block.latest_revision) + ",\"ordinal\":" +
++          std::to_string(block.ordinal) + ",\"tombstone\":" +
++          std::string(content.empty() ? "true" : "false") + "}";
++    }
++  }
++  affected.push_back(']');
++  std::string fallback = "null";
++  std::string oracle =
++      "{\"reconstructed_sha256\":" +
++      (projection.overlay_supported
++           ? JsonEscape(HashHex(Sha256(projection.latest)))
++           : "null") +
++      ",\"verified\":" +
++      std::string(projection.overlay_supported ? "true" : "false") + "}";
++  if (!projection.overlay_supported) {
++    fallback =
++        "{\"content_base64\":" +
++        JsonEscape(Base64Encode(projection.latest)) + ",\"reason\":" +
++        JsonEscape(projection.unsupported_reason) + ",\"reason_code\":" +
++        JsonEscape(projection.unsupported_reason_code) +
++        ",\"representation_kind\":\"FULL_LATEST\"" +
++        ",\"unsupported_patch_index\":" +
++        std::to_string(projection.unsupported_patch_index) + "}";
++  }
++  return "{\"affected_blocks\":" + affected + ",\"block_map\":" +
++         ProjectionBlockMapJson(state, projection) +
++         ",\"fallback\":" + fallback + ",\"map_complete\":" +
++         std::string(projection.overlay_supported ? "true" : "false") +
++         ",\"oracle\":" + oracle +
++         ",\"renderer_version\":\"rockskv.latest-blocks.v1\"" +
++         ",\"representation_kind\":\"LATEST_BLOCKS\"" +
++         ",\"status\":" +
++         JsonEscape(projection.overlay_supported ? "SUPPORTED"
++                                                 : "UNSUPPORTED") +
++         "}";
++}
++
++std::string ProjectionRepresentationsJson(const std::string& tenant,
++                                          const std::string& document,
++                                          const DocumentState& state,
++                                          const ReadProjection& projection) {
++  return "{\"FULL_LATEST\":{\"content_base64\":" +
++         JsonEscape(Base64Encode(projection.latest)) +
++         ",\"renderer_version\":\"rockskv.full-latest.v1\"" +
++         ",\"representation_kind\":\"FULL_LATEST\",\"size_bytes\":" +
++         std::to_string(projection.latest.size()) + "},\"LATEST_BLOCKS\":" +
++         LatestBlocksJson(state, projection) +
++         ",\"ORDERED\":{\"renderer_version\":\"rockskv.ordered.v1\"" +
++         ",\"representation_kind\":\"ORDERED\",\"view\":" +
++         InferenceJson(tenant, document, state, projection) + "}}";
++}
++
++std::string ProjectionBundleJson(const std::string& tenant,
++                                 const std::string& document,
++                                 const DocumentState& state,
++                                 const ReadProjection& projection,
++                                 const std::string& representations,
++                                 uint64_t decode_ns, uint64_t replay_ns,
++                                 uint64_t overlay_ns) {
++  return "{\"identity\":{\"base_revision\":" +
++         std::to_string(state.base_revision) + ",\"doc_id\":" +
++         JsonEscape(document) + ",\"document_epoch\":" +
++         std::to_string(state.epoch) + ",\"generation\":" +
++         std::to_string(state.generation) + ",\"revision\":" +
++         std::to_string(state.revision) + ",\"sha256\":" +
++         JsonEscape(HashHex(state.latest_hash)) + ",\"tenant_id\":" +
++         JsonEscape(tenant) + "},\"representations\":" + representations +
++         ",\"schema\":\"rockskv.native.projection-bundle.v1\"" +
++         ",\"work_counters\":{\"ordered_json_build_count\":" +
++         std::string(projection.ordered_json_requested ? "1" : "0") +
++         ",\"ordered_patch_serialization_count\":" +
++         std::to_string(projection.ordered_patch_serializations) +
++         ",\"overlay_ns\":" + std::to_string(overlay_ns) +
++         ",\"patch_chain_replay_count\":1" +
++         ",\"patch_replay_step_count\":" +
++         std::to_string(projection.patch_replay_steps) +
++         ",\"replay_ns\":" + std::to_string(replay_ns) +
++         ",\"state_decode_count\":1,\"state_decode_ns\":" +
++         std::to_string(decode_ns) + "}}";
++}
++
+ std::string StateIdentityJson(const DocumentState& state) {
+   return "{\"deleted\":" + std::string(state.deleted ? "true" : "false") +
+          ",\"document_epoch\":" + std::to_string(state.epoch) +
+@@ -2564,17 +2919,18 @@
+     const std::string key = DocumentKey(tenant, document);
+     std::unique_lock<std::mutex> write_lock(write_mutex_);
+     std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
+-    result = RecoverPublicationLocked(key);
+-    if (result.status != REVKV_NATIVE_OK) return result;
+-    write_lock.unlock();
+     DocumentState state;
+     bool found = false;
+-    result = LoadRaw(key, &state, &found);
++    result = RecoverPublicationLocked(key, &state, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     if (!found || state.deleted) {
+       return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
+                    "document does not exist");
+     }
++    // Recovery already decoded the authoritative state while write_mutex_ was
++    // held.  Reusing it avoids a second DB::Get/DecodeState and preserves a
++    // clear linearization point for this direct read.
++    write_lock.unlock();
+     std::string latest;
+     std::string error;
+     if (!Materialize(state, &latest, &error)) {
+@@ -2591,28 +2947,109 @@
+     const std::string key = DocumentKey(tenant, document);
+     std::unique_lock<std::mutex> write_lock(write_mutex_);
+     std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
+-    result = RecoverPublicationLocked(key);
++    DocumentState state;
++    bool found = false;
++    result = RecoverPublicationLocked(key, &state, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
+-    write_lock.unlock();
++    if (!found || state.deleted) {
++      return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
++                   "document does not exist");
++    }
++    // Pin before releasing the writer mutex.  Both the returned view and all
++    // validation below use the exact state already decoded by recovery.
+     runtime_->pins.fetch_add(1, std::memory_order_acq_rel);
++    write_lock.unlock();
+     struct PinGuard {
+       std::shared_ptr<RuntimeState> runtime;
+       ~PinGuard() { runtime->pins.fetch_sub(1, std::memory_order_acq_rel); }
+     } pin{runtime_};
++    ReadProjection projection;
++    std::string error;
++    if (!BuildReadProjection(state, true, false, &projection, &error)) {
++      return Error(REVKV_NATIVE_CORRUPTION, "DOCUMENT_CORRUPTION", error);
++    }
++    {
++      std::lock_guard<std::mutex> trace_lock(runtime_->trace.mutex);
++      ++runtime_->trace.projection_ordered_json_builds;
++      runtime_->trace.projection_ordered_patch_serializations +=
++          projection.ordered_patch_serializations;
++    }
++    return Ok(InferenceJson(tenant, document, state, projection));
++  }
++
++  NativeResult GetProjectionBundle(const JsonObject& request) {
++    std::string tenant;
++    std::string document;
++    NativeResult result = RequireIdentity(request, &tenant, &document);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    const std::string key = DocumentKey(tenant, document);
++    std::unique_lock<std::mutex> write_lock(write_mutex_);
++    std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
+     DocumentState state;
+     bool found = false;
+-    result = LoadRaw(key, &state, &found);
++    uint64_t decode_ns = 0;
++    result = RecoverPublicationLocked(key, &state, &found, &decode_ns);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     if (!found || state.deleted) {
+       return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
+                    "document does not exist");
+     }
+-    std::string latest;
++    // Acquire the mutation fence before releasing write_mutex_.  The state
++    // decoded by recovery is therefore the exact protected snapshot used by
++    // every representation below; no second DB::Get/DecodeState is needed.
++    runtime_->pins.fetch_add(1, std::memory_order_acq_rel);
++    write_lock.unlock();
++    struct PinGuard {
++      std::shared_ptr<RuntimeState> runtime;
++      ~PinGuard() { runtime->pins.fetch_sub(1, std::memory_order_acq_rel); }
++    } pin{runtime_};
++    ReadProjection projection;
+     std::string error;
+-    if (!Materialize(state, &latest, &error)) {
++    const auto replay_start = std::chrono::steady_clock::now();
++    const bool projected =
++        BuildReadProjection(state, true, true, &projection, &error);
++    const auto replay_end = std::chrono::steady_clock::now();
++    const uint64_t replay_ns = static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(replay_end -
++                                                             replay_start)
++            .count());
++    if (!projected) {
+       return Error(REVKV_NATIVE_CORRUPTION, "DOCUMENT_CORRUPTION", error);
+     }
+-    return Ok(InferenceJson(tenant, document, state));
++    const auto overlay_start = std::chrono::steady_clock::now();
++    const std::string representations = ProjectionRepresentationsJson(
++        tenant, document, state, projection);
++    const auto overlay_end = std::chrono::steady_clock::now();
++    const uint64_t overlay_ns = static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(overlay_end -
++                                                             overlay_start)
++            .count());
++    {
++      std::lock_guard<std::mutex> trace_lock(runtime_->trace.mutex);
++      ++runtime_->trace.projection_bundle_calls;
++      ++runtime_->trace.projection_bundle_state_decodes;
++      ++runtime_->trace.projection_bundle_patch_chain_replays;
++      runtime_->trace.projection_bundle_patch_steps +=
++          projection.patch_replay_steps;
++      runtime_->trace.projection_bundle_decode_ns += decode_ns;
++      runtime_->trace.projection_bundle_replay_ns += replay_ns;
++      runtime_->trace.projection_bundle_overlay_ns += overlay_ns;
++      ++runtime_->trace.projection_ordered_json_builds;
++      runtime_->trace.projection_ordered_patch_serializations +=
++          projection.ordered_patch_serializations;
++    }
++    AddTrace(runtime_,
++             "{\"event\":\"PROJECTION_BUNDLE\",\"generation\":" +
++                 std::to_string(state.generation) +
++                 ",\"latest_blocks_status\":" +
++                 JsonEscape(projection.overlay_supported ? "SUPPORTED"
++                                                         : "UNSUPPORTED") +
++                 ",\"patch_replay_steps\":" +
++                 std::to_string(projection.patch_replay_steps) +
++                 ",\"revision\":" + std::to_string(state.revision) + "}");
++    return Ok(ProjectionBundleJson(tenant, document, state, projection,
++                                   representations, decode_ns, replay_ns,
++                                   overlay_ns));
+   }
+ 
+   NativeResult BeginInference(const JsonObject& request) {
+@@ -2623,22 +3060,28 @@
+     const std::string key = DocumentKey(tenant, document);
+     std::unique_lock<std::mutex> write_lock(write_mutex_);
+     std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
+-    result = RecoverPublicationLocked(key);
+-    if (result.status != REVKV_NATIVE_OK) return result;
+-    write_lock.unlock();
+     DocumentState state;
+     bool found = false;
+-    result = LoadRaw(key, &state, &found);
++    result = RecoverPublicationLocked(key, &state, &found);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     if (!found || state.deleted) {
+       return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
+                    "document does not exist");
+     }
+-    std::string latest;
++    // The shared representation gate prevents mutation until the lease below
++    // is installed; no second DB read is needed after recovery.
++    write_lock.unlock();
++    ReadProjection projection;
+     std::string error;
+-    if (!Materialize(state, &latest, &error)) {
++    if (!BuildReadProjection(state, true, false, &projection, &error)) {
+       return Error(REVKV_NATIVE_CORRUPTION, "DOCUMENT_CORRUPTION", error);
+     }
++    {
++      std::lock_guard<std::mutex> trace_lock(runtime_->trace.mutex);
++      ++runtime_->trace.projection_ordered_json_builds;
++      runtime_->trace.projection_ordered_patch_serializations +=
++          projection.ordered_patch_serializations;
++    }
+     uint64_t lease_id = 0;
+     {
+       std::lock_guard<std::mutex> lock(runtime_->inference_lease_mutex);
+@@ -2660,7 +3103,8 @@
+                  std::to_string(lease_id) + ",\"revision\":" +
+                  std::to_string(state.revision) + "}");
+     return Ok("{\"lease_id\":" + std::to_string(lease_id) +
+-              ",\"view\":" + InferenceJson(tenant, document, state) + "}");
++              ",\"view\":" +
++              InferenceJson(tenant, document, state, projection) + "}");
+   }
+ 
+   NativeResult EndInference(const JsonObject& request) {
+@@ -3461,8 +3905,26 @@
+         ",\"jobs_seen\":" + std::to_string(trace.jobs_seen) +
+         ",\"keeps\":" + std::to_string(trace.keeps) +
+         ",\"materialized\":" + std::to_string(trace.materialized) +
+-        ",\"native_authority\":true,\"published\":" +
+-        std::to_string(trace.published) +
++        ",\"native_authority\":true" +
++        ",\"projection_bundle_calls\":" +
++        std::to_string(trace.projection_bundle_calls) +
++        ",\"projection_bundle_decode_ns\":" +
++        std::to_string(trace.projection_bundle_decode_ns) +
++        ",\"projection_bundle_overlay_ns\":" +
++        std::to_string(trace.projection_bundle_overlay_ns) +
++        ",\"projection_bundle_patch_chain_replays\":" +
++        std::to_string(trace.projection_bundle_patch_chain_replays) +
++        ",\"projection_bundle_patch_steps\":" +
++        std::to_string(trace.projection_bundle_patch_steps) +
++        ",\"projection_bundle_replay_ns\":" +
++        std::to_string(trace.projection_bundle_replay_ns) +
++        ",\"projection_bundle_state_decodes\":" +
++        std::to_string(trace.projection_bundle_state_decodes) +
++        ",\"projection_ordered_json_builds\":" +
++        std::to_string(trace.projection_ordered_json_builds) +
++        ",\"projection_ordered_patch_serializations\":" +
++        std::to_string(trace.projection_ordered_patch_serializations) +
++        ",\"published\":" + std::to_string(trace.published) +
+         ",\"schema\":\"revkv.native.trace.v1\"}";
+     if (clear) {
+       trace.events.clear();
+@@ -3470,6 +3932,15 @@
+       trace.published = trace.failed = trace.db_merge_calls = 0;
+       trace.dbimpl_read_calls = trace.dbimpl_write_calls = 0;
+       trace.cpu_rebases = 0;
++      trace.projection_bundle_calls = 0;
++      trace.projection_bundle_state_decodes = 0;
++      trace.projection_bundle_patch_chain_replays = 0;
++      trace.projection_bundle_patch_steps = 0;
++      trace.projection_bundle_decode_ns = 0;
++      trace.projection_bundle_replay_ns = 0;
++      trace.projection_bundle_overlay_ns = 0;
++      trace.projection_ordered_json_builds = 0;
++      trace.projection_ordered_patch_serializations = 0;
+     }
+     return Ok(std::move(json));
+   }
+@@ -3853,12 +4324,18 @@
+     }
+   }
+ 
+-  NativeResult RecoverPublicationLocked(const std::string& key) {
++  NativeResult RecoverPublicationLocked(
++      const std::string& key, DocumentState* recovered_state = nullptr,
++      bool* recovered_found = nullptr, uint64_t* decode_ns = nullptr) {
+     DocumentState state;
+     bool found = false;
+-    NativeResult result = LoadRaw(key, &state, &found);
+-    if (result.status != REVKV_NATIVE_OK || !found ||
+-        !state.rebase_publication_pending) {
++    NativeResult result = LoadRaw(key, &state, &found, decode_ns);
++    if (recovered_found != nullptr) *recovered_found = found;
++    if (result.status != REVKV_NATIVE_OK || !found) {
++      return result;
++    }
++    if (!state.rebase_publication_pending) {
++      if (recovered_state != nullptr) *recovered_state = state;
+       return result;
+     }
+     std::string tenant;
+@@ -3895,6 +4372,7 @@
+     if (!status.ok()) {
+       return StatusError(status, "recover compaction publication");
+     }
++    if (recovered_state != nullptr) *recovered_state = acknowledged;
+     IncrementWrite();
+     AddTrace(runtime_,
+              "{\"event\":\"PUBLICATION_OUTBOX_RECOVERED\",\"key_base64\":" +
+@@ -3937,7 +4415,7 @@
+   }
+ 
+   NativeResult LoadRaw(const std::string& key, DocumentState* state,
+-                       bool* found) {
++                       bool* found, uint64_t* decode_ns = nullptr) {
+     std::string encoded;
+     Status status = db_->Get(ReadOptions(), document_cf_, key, &encoded);
+     IncrementRead();
+@@ -3946,7 +4424,16 @@
+       return Ok("{}");
+     }
+     if (!status.ok()) return StatusError(status, "get");
+-    if (!DecodeState(encoded, state)) {
++    const auto decode_start = std::chrono::steady_clock::now();
++    const bool decoded = DecodeState(encoded, state);
++    const auto decode_end = std::chrono::steady_clock::now();
++    if (decode_ns != nullptr) {
++      *decode_ns = static_cast<uint64_t>(
++          std::chrono::duration_cast<std::chrono::nanoseconds>(decode_end -
++                                                               decode_start)
++              .count());
++    }
++    if (!decoded) {
+       return Error(REVKV_NATIVE_CORRUPTION, "DOCUMENT_CORRUPTION",
+                    "stored value is not a valid RevKV document state");
+     }
+@@ -4173,6 +4660,17 @@
+       });
+ }
+ 
++int revkv_native_get_projection_bundle(RevKVNativeHandle* handle,
++                                       const uint8_t* request,
++                                       size_t request_len,
++                                       RevKVNativeBuffer* result) {
++  return HandleOperation(
++      handle, request, request_len, result, "get_projection_bundle",
++      [](DocumentEngine& engine, const JsonObject& parsed) {
++        return engine.GetProjectionBundle(parsed);
++      });
++}
++
+ int revkv_native_begin_inference(RevKVNativeHandle* handle,
+                                  const uint8_t* request,
+                                  size_t request_len,

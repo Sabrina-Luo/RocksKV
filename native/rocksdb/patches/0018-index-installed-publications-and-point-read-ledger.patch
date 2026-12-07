@@ -1,0 +1,499 @@
+diff --git a/include/rocksdb/revkv_document_c.h b/include/rocksdb/revkv_document_c.h
+--- a/include/rocksdb/revkv_document_c.h
++++ b/include/rocksdb/revkv_document_c.h
+@@ -111,6 +111,10 @@
+                                                   const uint8_t* request,
+                                                   size_t request_len,
+                                                   RevKVNativeBuffer* result);
++REVKV_NATIVE_API int revkv_native_ledger_get(RevKVNativeHandle* handle,
++                                             const uint8_t* request,
++                                             size_t request_len,
++                                             RevKVNativeBuffer* result);
+ REVKV_NATIVE_API void revkv_native_buffer_free(RevKVNativeBuffer* buffer);
+ 
+ #ifdef __cplusplus
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -21,6 +21,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <optional>
++#include <set>
+ #include <shared_mutex>
+ #include <sstream>
+ #include <string>
+@@ -74,6 +75,8 @@
+ constexpr uint32_t kMaxPatchCount = 1000000;
+ constexpr uint32_t kMaxCompoundHunks = 256;
+ constexpr size_t kMaxTraceEvents = 4096;
++constexpr size_t kMaxPendingPublications = 256;
++constexpr size_t kMaxLedgerGetKeys = 256;
+ 
+ struct NativeResult {
+   int status = REVKV_NATIVE_OK;
+@@ -136,9 +139,10 @@
+ }
+ 
+ struct JsonValue {
+-  enum class Type { kString, kUint, kBool, kNull };
++  enum class Type { kString, kStringList, kUint, kBool, kNull };
+   Type type = Type::kNull;
+   std::string string_value;
++  std::vector<std::string> string_list;
+   uint64_t uint_value = 0;
+   bool bool_value = false;
+ };
+@@ -170,6 +174,18 @@
+                    "{\"field\":" + JsonEscape(key) + "}");
+     }
+     *value = it->second.string_value;
++    return Ok("{}");
++  }
++
++  NativeResult RequireStringList(
++      const std::string& key, const std::vector<std::string>** value) const {
++    auto it = values_.find(key);
++    if (it == values_.end() || it->second.type != JsonValue::Type::kStringList) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "MISSING_FIELD",
++                   "required string list field is missing",
++                   "{\"field\":" + JsonEscape(key) + "}");
++    }
++    *value = &it->second.string_list;
+     return Ok("{}");
+   }
+ 
+@@ -408,6 +424,25 @@
+         value->type = JsonValue::Type::kString;
+         return ParseString(&value->string_value, error);
+       }
++      if (Consume('[')) {
++        value->type = JsonValue::Type::kStringList;
++        SkipWhitespace();
++        if (Consume(']')) return true;
++        do {
++          SkipWhitespace();
++          if (value->string_list.size() == kMaxLedgerGetKeys) {
++            *error = "string list exceeds maximum size";
++            return false;
++          }
++          std::string item;
++          if (!ParseString(&item, error)) return false;
++          value->string_list.push_back(std::move(item));
++          SkipWhitespace();
++          if (Consume(']')) return true;
++        } while (Consume(','));
++        *error = "expected ',' or ']' in string list";
++        return false;
++      }
+       if (Match("true")) {
+         value->type = JsonValue::Type::kBool;
+         value->bool_value = true;
+@@ -423,7 +458,7 @@
+         return true;
+       }
+       if (data_[pos_] < '0' || data_[pos_] > '9') {
+-        *error = "JSON values must be strings, unsigned integers, booleans, or null";
++        *error = "unsupported JSON value";
+         return false;
+       }
+       uint64_t number = 0;
+@@ -1952,6 +1987,12 @@
+ 
+ struct RuntimeState {
+   mutable std::shared_mutex representation_gate;
++  // Job Finish holds the exclusive gate. DocumentEngine consumes this set
++  // under write_mutex_ then the gate (shared or exclusive). No RocksDB calls
++  // from Finish: Install calls it while holding the RocksDB DB mutex.
++  std::set<std::string> pending_publications;
++  size_t pending_publication_limit = kMaxPendingPublications;
++  bool publication_full_scan_required = false;  // sticky for this handle
+   std::atomic<uint64_t> pins{0};
+   // EC5 diagnostic control.  This is sampled once when a native handle opens
+   // and never persisted in RocksDB.  Production/default handles leave it
+@@ -1972,6 +2013,12 @@
+   TraceState trace;
+ };
+ 
++struct PublicationWork {
++  bool full_scan = false;
++  size_t scanned_values = 0;
++  size_t target_reads = 0;
++};
++
+ void AddTrace(const std::shared_ptr<RuntimeState>& runtime,
+               const std::string& event) {
+   std::lock_guard<std::mutex> lock(runtime->trace.mutex);
+@@ -2010,6 +2057,44 @@
+   const char* keep_reason() const override { return keep_reason_.c_str(); }
+   const std::shared_ptr<CompactionCallState>& call() const { return call_; }
+ 
++  void RecordPublication(const Slice& key) const {
++    // Subcompaction workers share the context. Finish joins them before
++    // consuming this bounded set. Allocation failure cannot mean "no work".
++    std::lock_guard<std::mutex> lock(publication_mutex_);
++    if (publication_overflow_) return;
++    try {
++      if (publication_keys_.size() < runtime->pending_publication_limit) {
++        publication_keys_.insert(key.ToString());
++        return;
++      }
++    } catch (const std::bad_alloc&) {
++    }
++    publication_overflow_ = true;
++  }
++
++  void RegisterInstalledPublications(bool installed) const {
++    if (materialized_count.load(std::memory_order_relaxed) == 0) return;
++    assert(gate_.owns_lock());
++    // Treat an install error as untrusted rather than assuming its manifest
++    // outcome from the status alone. The durable marker remains authoritative.
++    if (!installed || publication_overflow_ || publication_keys_.empty()) {
++      runtime->publication_full_scan_required = true;
++    }
++    if (runtime->publication_full_scan_required) return;
++    try {
++      for (const std::string& key : publication_keys_) {
++        if (runtime->pending_publications.size() ==
++            runtime->pending_publication_limit) {
++          runtime->publication_full_scan_required = true;
++          return;
++        }
++        runtime->pending_publications.insert(key);
++      }
++    } catch (const std::bad_alloc&) {
++      runtime->publication_full_scan_required = true;
++    }
++  }
++
+   std::shared_ptr<RuntimeState> runtime;
+   RevKVCompactionRequest request;
+   mutable std::atomic<uint64_t> materialized_count{0};
+@@ -2019,6 +2104,9 @@
+   std::shared_ptr<CompactionCallState> call_;
+   std::string keep_reason_;
+   std::unique_lock<std::shared_mutex> gate_;
++  mutable std::mutex publication_mutex_;
++  mutable std::set<std::string> publication_keys_;
++  mutable bool publication_overflow_ = false;
+ };
+ 
+ std::string CompactionInputPrefixJson(const RevKVCompactionRequest& request) {
+@@ -2241,6 +2329,7 @@
+     ++merged.generation;
+     merged.patches.clear();
+     merge_out->new_value = EncodeState(merged);
++    concrete.RecordPublication(merge_in.key);
+     concrete.materialized_count.fetch_add(1, std::memory_order_relaxed);
+     if (call != nullptr) {
+       call->materialized.fetch_add(1, std::memory_order_relaxed);
+@@ -2283,6 +2372,7 @@
+               uint64_t output_files, uint64_t output_bytes,
+               const std::vector<uint64_t>& output_file_numbers) const override {
+     const auto& concrete = static_cast<const CompactionContextImpl&>(context);
++    concrete.RegisterInstalledPublications(installed);
+     uint64_t count =
+         concrete.materialized_count.load(std::memory_order_relaxed);
+     {
+@@ -3350,6 +3440,12 @@
+         disable_natural_environment != nullptr &&
+         std::strcmp(disable_natural_environment, "1") == 0;
+     runtime->test_only_disable_natural_rebase = disable_natural_rebase;
++    const char* force_pending_overflow =
++        std::getenv("REVKV_NATIVE_TEST_ONLY_PENDING_PUBLICATION_OVERFLOW");
++    if (force_pending_overflow != nullptr &&
++        std::strcmp(force_pending_overflow, "1") == 0) {
++      runtime->pending_publication_limit = 0;
++    }
+     auto merge_operator = std::make_shared<DocumentMergeOperator>(runtime);
+ 
+     DBOptions db_options;
+@@ -3399,7 +3495,7 @@
+                  : StatusError(status, "database identity");
+     }
+     std::unique_ptr<DocumentEngine> engine(new DocumentEngine(
+-        path, db, handles[0], handles[1], handles[2], handles[3],
++        path, database_id, db, handles[0], handles[1], handles[2], handles[3],
+         std::move(runtime), std::move(merge_operator)));
+     NativeResult guard = engine->EnsureFormatGuard();
+     if (guard.status != REVKV_NATIVE_OK) return guard;
+@@ -4817,6 +4913,11 @@
+     }
+ 
+     std::lock_guard<std::mutex> lock(write_mutex_);
++    std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    // If a job installed after the caller's read, acknowledge it first.
++    // Its new sequence must conflict with the caller's stale CAS.
++    result = RecoverPendingPublicationsLocked();
++    if (result.status != REVKV_NATIVE_OK) return result;
+     std::string encoded_sequence;
+     Status status =
+         db_->Get(ReadOptions(), owner_cf_, kOwnerSequenceKey, &encoded_sequence);
+@@ -4860,7 +4961,105 @@
+               std::to_string(sequence) + "}");
+   }
+ 
+-  NativeResult LedgerSnapshot() {
++  NativeResult LedgerGet(const JsonObject& request) {
++    std::string kind;
++    NativeResult result = request.RequireString("kind", &kind);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (kind != "owner" && kind != "outbox") {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_LEDGER_KIND",
++                   "ledger kind must be owner or outbox");
++    }
++    const std::vector<std::string>* ids = nullptr;
++    result = request.RequireStringList("record_ids", &ids);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    std::set<std::string> unique;
++    for (const std::string& id : *ids) {
++      if (id.empty() || id.size() > 256 || id.find('\0') != std::string::npos ||
++          !unique.insert(id).second) {
++        return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_LEDGER_RECORD_ID",
++                     "ledger keys must be unique bounded non-empty text");
++      }
++    }
++    std::unique_lock<std::mutex> write_lock(write_mutex_);
++    std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    PublicationWork work;
++    result = RecoverPendingPublicationsLocked(&work);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    write_lock.unlock();
++    const ROCKSDB_NAMESPACE::Snapshot* snapshot = db_->GetSnapshot();
++    if (snapshot == nullptr) {
++      return Error(REVKV_NATIVE_INTERNAL, "SNAPSHOT_FAILED",
++                   "RocksDB did not create a ledger snapshot");
++    }
++    struct SnapshotGuard {
++      DB* db;
++      const ROCKSDB_NAMESPACE::Snapshot* snapshot;
++      ~SnapshotGuard() { db->ReleaseSnapshot(snapshot); }
++    } guard{db_, snapshot};
++    // The gate is needed through snapshot acquisition, not immutable point
++    // reads themselves. Releasing it here avoids delaying background jobs.
++    gate.unlock();
++    ReadOptions options;
++    options.snapshot = snapshot;
++    uint64_t sequence = 0;
++    result = ReadLedgerSequence(options, &sequence);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    const char* prefix =
++        kind == "owner" ? kOwnerRecordPrefix : kOutboxRecordPrefix;
++    std::string rows = "[";
++    size_t found = 0;
++    for (size_t i = 0; i < ids->size(); ++i) {
++      const std::string& id = (*ids)[i];
++      if (i != 0) rows.push_back(',');
++      std::string record;
++      Status status = db_->Get(options, owner_cf_, std::string(prefix) + id,
++                               &record);
++      if (status.IsNotFound()) {
++        rows.append("null");
++        continue;
++      }
++      if (!status.ok()) return StatusError(status, "ledger record get");
++      if (!BoundedJsonObject(record)) {
++        return Error(REVKV_NATIVE_CORRUPTION, "LEDGER_RECORD_CORRUPTION",
++                     "native owner ledger contains an invalid record",
++                     "{\"record_id\":" + JsonEscape(id) + "}");
++      }
++      rows.append("{\"record_id\":");
++      rows.append(JsonEscape(id));
++      rows.append(",\"record_json\":");
++      rows.append(JsonEscape(record));
++      rows.push_back('}');
++      if (rows.size() > 112ULL * 1024 * 1024) {
++        return Error(REVKV_NATIVE_INVALID_ARGUMENT, "LEDGER_GET_TOO_LARGE",
++                     "ledger point response exceeds its byte limit");
++      }
++      ++found;
++    }
++    rows.push_back(']');
++    IncrementRead();
++    return Ok("{\"database_id\":" + JsonEscape(database_id_) +
++              ",\"kind\":" + JsonEscape(kind) +
++              ",\"point_keys\":" + std::to_string(ids->size()) +
++              ",\"publication_full_scan\":" +
++              (work.full_scan ? "true" : "false") +
++              ",\"publication_scan_values\":" +
++              std::to_string(work.scanned_values) +
++              ",\"publication_target_reads\":" +
++              std::to_string(work.target_reads) +
++              ",\"records\":" + rows +
++              ",\"returned_rows\":" + std::to_string(found) +
++              ",\"schema\":\"revkv.native.ledger-get.v1\",\"sequence\":" +
++              std::to_string(sequence) + "}");
++  }
++
++  NativeResult LedgerSnapshot(const JsonObject& request) {
++    bool audit_publications = false;
++    NativeResult input =
++        request.OptionalBool("audit_publications", false, &audit_publications);
++    if (input.status != REVKV_NATIVE_OK) return input;
++    bool outbox_only = false;
++    input = request.OptionalBool("outbox_only", false, &outbox_only);
++    if (input.status != REVKV_NATIVE_OK) return input;
+     // A natural CompactionJob publishes the new representation atomically in
+     // its SST/manifest job.  The owner ledger lives in a separate column
+     // family, so acknowledge any installed publications before taking the
+@@ -4869,7 +5068,8 @@
+     // exclusive gate, so the inverse order would form a three-party cycle.
+     std::unique_lock<std::mutex> write_lock(write_mutex_);
+     std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
+-    NativeResult recovery = RecoverAllPublicationsLocked();
++    NativeResult recovery = audit_publications ? RecoverAllPublicationsLocked()
++                                              : RecoverPendingPublicationsLocked();
+     if (recovery.status != REVKV_NATIVE_OK) return recovery;
+     // Keep the shared gate through RocksDB snapshot acquisition/iteration so
+     // the ledger's linearization point cannot fall after an unacknowledged
+@@ -4930,11 +5130,13 @@
+       output->push_back(']');
+       return Ok("{}");
+     };
+-    std::string owners;
+-    NativeResult result = collect(kOwnerRecordPrefix, &owners);
+-    if (result.status != REVKV_NATIVE_OK) return result;
++    std::string owners = "[]";
++    if (!outbox_only) {
++      NativeResult result = collect(kOwnerRecordPrefix, &owners);
++      if (result.status != REVKV_NATIVE_OK) return result;
++    }
+     std::string outbox;
+-    result = collect(kOutboxRecordPrefix, &outbox);
++    NativeResult result = collect(kOutboxRecordPrefix, &outbox);
+     if (result.status != REVKV_NATIVE_OK) return result;
+     IncrementRead();
+     return Ok("{\"authority\":\"ROCKSDB_COLUMN_FAMILY\","
+@@ -5093,13 +5295,15 @@
+   }
+ 
+  private:
+-  DocumentEngine(std::string path, DB* db, ColumnFamilyHandle* default_cf,
++  DocumentEngine(std::string path, std::string database_id, DB* db,
++                 ColumnFamilyHandle* default_cf,
+                  ColumnFamilyHandle* document_cf,
+                  ColumnFamilyHandle* owner_cf,
+                  ColumnFamilyHandle* format_guard_cf,
+                  std::shared_ptr<RuntimeState> runtime,
+                  std::shared_ptr<DocumentMergeOperator> merge_operator)
+       : path_(std::move(path)),
++        database_id_(std::move(database_id)),
+         db_(db),
+         default_cf_(default_cf),
+         document_cf_(document_cf),
+@@ -5450,11 +5654,12 @@
+     bool found = false;
+     NativeResult result = LoadRaw(key, &state, &found, decode_ns);
+     if (recovered_found != nullptr) *recovered_found = found;
+-    if (result.status != REVKV_NATIVE_OK || !found) {
+-      return result;
+-    }
+-    if (!state.rebase_publication_pending) {
+-      if (recovered_state != nullptr) *recovered_state = state;
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (!found || !state.rebase_publication_pending) {
++      // An installed job may have produced a superseded version of this key.
++      // The gated read of the current value, not the set, is authoritative.
++      runtime_->pending_publications.erase(key);
++      if (found && recovered_state != nullptr) *recovered_state = state;
+       return result;
+     }
+     std::string tenant;
+@@ -5491,6 +5696,12 @@
+     if (!status.ok()) {
+       return StatusError(status, "recover compaction publication");
+     }
++    const char* crash_after_ack =
++        std::getenv("REVKV_NATIVE_TEST_ONLY_CRASH_AFTER_PUBLICATION_ACK");
++    if (crash_after_ack != nullptr && std::strcmp(crash_after_ack, "1") == 0) {
++      std::_Exit(88);
++    }
++    runtime_->pending_publications.erase(key);
+     if (recovered_state != nullptr) *recovered_state = acknowledged;
+     IncrementWrite();
+     AddTrace(runtime_,
+@@ -5500,12 +5711,28 @@
+     return Ok("{}");
+   }
+ 
+-  NativeResult RecoverAllPublicationsLocked() {
++  NativeResult RecoverPendingPublicationsLocked(PublicationWork* work = nullptr) {
++    if (runtime_->publication_full_scan_required) {
++      return RecoverAllPublicationsLocked(work);
++    }
++    while (!runtime_->pending_publications.empty()) {
++      // Recovery erases its entry only after the persisted marker is cleared.
++      const std::string key = *runtime_->pending_publications.begin();
++      if (work != nullptr) ++work->target_reads;
++      NativeResult result = RecoverPublicationLocked(key);
++      if (result.status != REVKV_NATIVE_OK) return result;
++    }
++    return Ok("{}");
++  }
++
++  NativeResult RecoverAllPublicationsLocked(PublicationWork* work = nullptr) {
++    if (work != nullptr) work->full_scan = true;
+     ReadOptions options;
+     std::unique_ptr<Iterator> iterator(db_->NewIterator(options, document_cf_));
+     std::vector<std::string> pending;
+     for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+       if (IsFormatGuardKey(iterator->key())) continue;
++      if (work != nullptr) ++work->scanned_values;
+       DocumentState state;
+       if (!DecodeState(iterator->value(), &state)) {
+         return Error(REVKV_NATIVE_CORRUPTION, "DOCUMENT_CORRUPTION",
+@@ -5521,10 +5748,26 @@
+     Status status = iterator->status();
+     if (!status.ok()) return StatusError(status, "publication recovery scan");
+     for (const std::string& key : pending) {
++      if (work != nullptr) ++work->target_reads;
+       NativeResult result = RecoverPublicationLocked(key);
+       if (result.status != REVKV_NATIVE_OK) return result;
+     }
++    runtime_->pending_publications.clear();
+     return Ok("{\"recovered\":" + std::to_string(pending.size()) + "}");
++  }
++
++  NativeResult ReadLedgerSequence(const ReadOptions& options, uint64_t* sequence) {
++    std::string encoded;
++    Status status = db_->Get(options, owner_cf_, kOwnerSequenceKey, &encoded);
++    if (status.IsNotFound()) {
++      *sequence = 0;
++    } else if (!status.ok()) {
++      return StatusError(status, "ledger sequence read");
++    } else if (!DecodeSequence(encoded, sequence)) {
++      return Error(REVKV_NATIVE_CORRUPTION, "LEDGER_SEQUENCE_CORRUPTION",
++                   "native owner sequence is malformed");
++    }
++    return Ok("{}");
+   }
+ 
+   NativeResult RecoverAllPublications() {
+@@ -5579,6 +5822,7 @@
+   }
+ 
+   std::string path_;
++  std::string database_id_;
+   DB* db_;
+   ColumnFamilyHandle* default_cf_;
+   ColumnFamilyHandle* document_cf_;
+@@ -5891,8 +6135,17 @@
+                                  RevKVNativeBuffer* result) {
+   return HandleOperation(
+       handle, request, request_len, result, "ledger_snapshot",
+-      [](DocumentEngine& engine, const JsonObject&) {
+-        return engine.LedgerSnapshot();
++      [](DocumentEngine& engine, const JsonObject& parsed) {
++        return engine.LedgerSnapshot(parsed);
++      });
++}
++
++int revkv_native_ledger_get(RevKVNativeHandle* handle, const uint8_t* request,
++                            size_t request_len, RevKVNativeBuffer* result) {
++  return HandleOperation(
++      handle, request, request_len, result, "ledger_get",
++      [](DocumentEngine& engine, const JsonObject& parsed) {
++        return engine.LedgerGet(parsed);
+       });
+ }
+ 

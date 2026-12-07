@@ -1,0 +1,38 @@
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -2697,18 +2697,22 @@
+                            ? "PARAGRAPH"
+                            : (changed_total <= 512 ? "EXACT_WITH_CONTEXT"
+                                                    : "EXACT_FRAGMENT");
+-  if (update.granularity == "EXACT_WITH_CONTEXT") {
+-    const size_t before_start =
+-        Utf8Ceil(state.base, prefix > 96 ? prefix - 96 : 0);
+-    const size_t after_start = state.base.size() - suffix;
+-    const size_t after_end = Utf8Floor(
+-        state.base,
+-        std::min(state.base.size(), after_start + static_cast<size_t>(96)));
+-    update.context_before =
+-        state.base.substr(before_start, prefix - before_start);
+-    update.context_after =
+-        state.base.substr(after_start, after_end - after_start);
+-  }
++  // Coalescing several distant edits can make the changed interval a large
++  // PARAGRAPH even when its first changed byte is in the middle of a field,
++  // e.g. immediately after the unchanged "torch." prefix.  The model-facing
++  // current region must retain that bounded unchanged context for every
++  // coalesced granularity; otherwise the byte oracle passes while the latest
++  // fact is rendered as an incomplete identifier.
++  const size_t before_start =
++      Utf8Ceil(state.base, prefix > 96 ? prefix - 96 : 0);
++  const size_t after_start = state.base.size() - suffix;
++  const size_t after_end = Utf8Floor(
++      state.base,
++      std::min(state.base.size(), after_start + static_cast<size_t>(96)));
++  update.context_before =
++      state.base.substr(before_start, prefix - before_start);
++  update.context_after =
++      state.base.substr(after_start, after_end - after_start);
+   update.effective_revision = state.revision;
+   update.block_id = ProjectionBlockId(state, projection.blocks.size(),
+                                       update.base_start, update.base_end);

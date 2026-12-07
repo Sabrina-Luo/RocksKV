@@ -1,0 +1,13 @@
+{
+  "schema": "ROCKSKV_DATASET_INTEGRITY_V1",
+  "sha256": {
+    "README.md": "88d2106f9ca62287c11afa3404372c1b9e897cfec468f2bcb72a2c7c4b27f977",
+    "licenses/Etcd-LICENSE.txt": "0414997af3d16b6d7d4a0cae099b56ebc5df41159ac0fc67172d233e90e6526c",
+    "licenses/Prometheus-NOTICE.txt": "ac9e304462a58a4d71b6488423d4447e614c8b31d517fe24345016522c102a78",
+    "system/G-base.md": "fb4d3424a5c1283c556b4a389b18a73b7a6f28566c5ab281befe77b44b0cac8c",
+    "system/P-base.md": "e8e46a19cf32a595aab6222b7ba4f6c8d8b4dffb91d0653a3e953e0992a84224",
+    "system/Q-base.md": "8e2ba0da31602bd9d01f6024c0eefa2ff64340704bd7a23911238432dec3150d",
+    "system/workload.json": "783a0b40d1c4a635520b573d775736d418fa12a05ff94eb7516e693a1c02edcf",
+    "selector/workload.json": "e04d5d1dbe07e1381b9973a3075ce28a18d0a1cbb847a7ac3c6ec29856422ce3"
+  }
+}

@@ -1,0 +1,93 @@
+--- a/include/rocksdb/revkv_document_c.h
++++ b/include/rocksdb/revkv_document_c.h
+@@ -72,5 +72,8 @@ REVKV_NATIVE_API int revkv_native_get_inference_view(
+     RevKVNativeHandle* handle, const uint8_t* request, size_t request_len,
+     RevKVNativeBuffer* result);
++REVKV_NATIVE_API int revkv_native_get_policy_metadata(
++    RevKVNativeHandle* handle, const uint8_t* request, size_t request_len,
++    RevKVNativeBuffer* result);
+ REVKV_NATIVE_API int revkv_native_get_projection_bundle(
+     RevKVNativeHandle* handle, const uint8_t* request, size_t request_len,
+     RevKVNativeBuffer* result);
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -2500,6 +2500,31 @@ std::string LatestJson(const std::string& tenant,
+          ",\"tenant_id\":" + JsonEscape(tenant) + "}";
+ }
+ 
++std::string PolicyMetadataJson(const std::string& tenant,
++                               const std::string& document,
++                               const DocumentState& state) {
++  uint64_t hunk_count = 0;
++  uint64_t logical_revision_count = 0;
++  uint64_t previous_revision = 0;
++  for (const Patch& patch : state.patches) {
++    ++hunk_count;
++    const uint64_t revision = patch.expected_revision + 1;
++    if (revision != previous_revision) {
++      ++logical_revision_count;
++      previous_revision = revision;
++    }
++  }
++  return "{\"base_revision\":" + std::to_string(state.base_revision) +
++         ",\"doc_id\":" + JsonEscape(document) +
++         ",\"document_epoch\":" + std::to_string(state.epoch) +
++         ",\"generation\":" + std::to_string(state.generation) +
++         ",\"hunk_count\":" + std::to_string(hunk_count) +
++         ",\"logical_revision_count\":" + std::to_string(logical_revision_count) +
++         ",\"revision\":" + std::to_string(state.revision) +
++         ",\"sha256\":" + JsonEscape(HashHex(state.latest_hash)) +
++         ",\"tenant_id\":" + JsonEscape(tenant) + "}";
++}
++
+ std::string InferenceJson(const std::string& tenant,
+                           const std::string& document,
+                           const DocumentState& state,
+@@ -3950,6 +3970,29 @@ class DocumentEngine {
+     return Ok(InferenceJson(tenant, document, state, projection));
+   }
+ 
++  NativeResult GetPolicyMetadata(const JsonObject& request) {
++    std::string tenant;
++    std::string document;
++    NativeResult result = RequireIdentity(request, &tenant, &document);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    const std::string key = DocumentKey(tenant, document);
++    std::unique_lock<std::mutex> write_lock(write_mutex_);
++    std::shared_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    DocumentState state;
++    bool found = false;
++    result = RecoverPublicationLocked(key, &state, &found);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (!found || state.deleted) {
++      return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
++                   "document does not exist");
++    }
++    // This policy read intentionally does not Materialize(), replay patches,
++    // serialize Patch payloads, or construct any inference representation.
++    // Recovery supplies the authoritative, version-bound identity under the
++    // same mutation gates used by the full read paths.
++    return Ok(PolicyMetadataJson(tenant, document, state));
++  }
++
+   NativeResult GetProjectionBundle(const JsonObject& request) {
+     std::string tenant;
+     std::string document;
+@@ -5658,6 +5701,17 @@ int revkv_native_get_inference_view(RevKVNativeHandle* handle,
+       });
+ }
+ 
++int revkv_native_get_policy_metadata(RevKVNativeHandle* handle,
++                                     const uint8_t* request,
++                                     size_t request_len,
++                                     RevKVNativeBuffer* result) {
++  return HandleOperation(
++      handle, request, request_len, result, "get_policy_metadata",
++      [](DocumentEngine& engine, const JsonObject& parsed) {
++        return engine.GetPolicyMetadata(parsed);
++      });
++}
++
+ int revkv_native_get_projection_bundle(RevKVNativeHandle* handle,
+                                        const uint8_t* request,
+                                        size_t request_len,

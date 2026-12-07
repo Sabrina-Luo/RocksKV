@@ -1,0 +1,187 @@
+{
+  "scope": "HISTORICAL_NUMERIC_PARAMETERS_ONLY_NOT_A_RUNTIME_APPROVAL",
+  "proxy": {
+    "schema": "rockskv.v463.economic-proxy.v1",
+    "hypothesis": "RESEARCH_PROXY_NOT_QUALIFIED_FULL_CYCLE_MODEL",
+    "native_model": {
+      "schema": "rockskv.v462.native-resettable-model.v1",
+      "q_hat": 2,
+      "point": {
+        "A_R": 9.601777762410201,
+        "B_R": 12.694978139855987,
+        "b_R": 0.5437413628859799,
+        "c_R": 3.093200377445786,
+        "d_R": 0.5419040657040073,
+        "native_only_k_star": 3.373050469279742,
+        "native_only_integer": 3
+      },
+      "bounds": {
+        "b_R_low": 0.33033891362317935,
+        "b_R_high": 0.7616821417482375,
+        "c_R_low": -1.5318451846951087,
+        "c_R_high": 8.202361890216809
+      },
+      "component_points": {
+        "query_delta": {
+          "intercept": 0.6799475618766864,
+          "slope": 0.17612874299990008
+        },
+        "patch": {
+          "intercept": 2.827269077545717,
+          "slope": 0.19148387688617968
+        },
+        "publication": {
+          "intercept": 4.45309550119916,
+          "slope": 0.35042018881782755
+        }
+      },
+      "component_vertices": {
+        "query_delta": [
+          [
+            2.8740008444444447,
+            0.1677938888888888
+          ],
+          [
+            2.9683421519379847,
+            0.07345258139534881
+          ],
+          [
+            -1.484401704761905,
+            0.18001170476190476
+          ],
+          [
+            -1.445652066666667,
+            0.17516800000000002
+          ],
+          [
+            -1.3724925999999922,
+            0.17288176666666644
+          ],
+          [
+            -1.2192702999999971,
+            0.16862559166666657
+          ],
+          [
+            -1.5810480868217056,
+            0.2766580868217054
+          ],
+          [
+            2.856428333333333,
+            0.17218701666666672
+          ],
+          [
+            2.673258333333335,
+            0.17981909999999995
+          ],
+          [
+            2.607168333333341,
+            0.1814713499999998
+          ]
+        ],
+        "patch": [
+          [
+            3.0848731112640504,
+            0.18343375083248176
+          ],
+          [
+            3.0701969086081604,
+            0.19810995348837213
+          ],
+          [
+            2.666345137903468,
+            0.19651274999999996
+          ],
+          [
+            2.618932265484161,
+            0.20836596810482666
+          ]
+        ],
+        "publication": [
+          [
+            5.040265716573397,
+            0.3328232201427752
+          ],
+          [
+            4.979922366604487,
+            0.34036613888888884
+          ],
+          [
+            4.530901188951065,
+            0.3455573333333335
+          ],
+          [
+            4.404839119180861,
+            0.35343621269397124
+          ]
+        ]
+      },
+      "error_radius_ms": {
+        "query_delta": 2.1958260000000003,
+        "patch": 0.6244838620965325,
+        "publication": 0.6795704777155986
+      },
+      "query_delta_repeat_range_ms": 2.1958260000000003,
+      "reset_anchor": 2.7073067805555553,
+      "age_fit": [
+        1,
+        44
+      ],
+      "direct_reset_age": 0,
+      "training_positions": [
+        36,
+        40
+      ],
+      "error_position": 44,
+      "full_model_qualified": false,
+      "full_period": null,
+      "known_resettable_query_projection_calls": 1,
+      "full_E_s_status": "MUST_INCLUDE_GPU_REPRESENTATION_CACHE_OWNER_AND_REMAINING_PREPARATION;NOT_IDENTIFIED_YET",
+      "capital_derivation": "c_R=P_native_intercept-q*a_query_delta;M_R-K_R=c_R+(d_R-b_R)*i",
+      "publication_scope": "REAL_NATIVE_SERVICE_NO_GPU_CACHE_OWNERS;NOT_FULL_MAINTENANCE_PRICE",
+      "omitted_resettable_candidates": "NATIVE_BINDING_AND_REMAINING_CONTROLLER_WORK_RETAINED_IN_ACTION_SERVICE_RESIDUAL;NOT_CLAIMED_ZERO",
+      "no_engine_costs_deleted": true,
+      "no_negative_value_clipping": true,
+      "source_sha256": "7e8fc0cfa8d52195b34904d4330908737c32e51150277de5bae20bac5287a6b1"
+    },
+    "source_native_sha256": "fa41c56d7385efffb366eafcc50c9e3cd7c8a7e234de2b7821cc50dc3cc3a1e5",
+    "capital_pool": 5,
+    "gamma_point_ms": 196.9253752,
+    "gamma_low_ms": 176.340325,
+    "gamma_high_ms": 236.526216,
+    "b_point": 0.5437413628859799,
+    "b_low": 0.33033891362317935,
+    "b_high": 0.7616821417482375,
+    "c_R_point": 3.093200377445786,
+    "c_R_low": -1.5318451846951087,
+    "c_R_high": 8.202361890216809,
+    "c_proxy_point": 200.01857557744577,
+    "c_proxy_low": 174.8084798153049,
+    "c_proxy_high": 244.72857789021683,
+    "age_coverage": [
+      1,
+      44
+    ],
+    "q_hat": 2,
+    "remaining_action_service": "UNIDENTIFIED_NONZERO;RETAIN_ALL_REAL_SERVICE_IN_PROSPECTIVE_SYSTEM",
+    "cost_path": "NARROW_ONE_PROJECTION_COMPONENT;ORIGINAL_METRIC_EXTRA_PROJECTION_AND_MODEL_OVERHEAD_PAID_IN_FULL_TIME",
+    "uncertainty": "DESCRIPTIVE_RANGE_NOT_CI;ALL_MATCHING_PRIOR_RECORDS_NO_OUTLIER_DELETION",
+    "k_point": 27,
+    "k_min": 21,
+    "k_max": 38,
+    "k_star_point": 27.124015082198063,
+    "adopted_rule": "LEAST_INTEGER_B_LOW_K_KPLUS1_GE_2_C_PROXY_HIGH"
+  },
+  "domain": {
+    "representation": "FULL_LATEST",
+    "renderer": "rockskv.full-latest.v1",
+    "apc_fraction_min": 0.8,
+    "apc_fraction_max": 1,
+    "ratio_min": 0.65,
+    "ratio_max": 1.12,
+    "base_min": 64000,
+    "base_max": 65000,
+    "latest_min": 62000,
+    "latest_max": 64000,
+    "minimum_effective_history_fraction": 0.5
+  }
+}

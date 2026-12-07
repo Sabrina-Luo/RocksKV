@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "Please cite the RocksKV manuscript, currently under review."
+type: software
+title: "RocksKV: An Inference-Aware Key-Value Store for Evolving Documents"
+repository-code: "https://github.com/Sabrina-Luo/RocksKV"
+authors:
+  - family-names: Luo
+    given-names: Xinyi
+    affiliation: East China Normal University
+  - family-names: Sheng
+    given-names: Ziao
+    affiliation: East China Normal University
+  - family-names: Deng
+    given-names: Peng
+    affiliation: East China Normal University
+  - family-names: Hu
+    given-names: Huiqi
+    affiliation: East China Normal University
+  - family-names: Zhou
+    given-names: Xuan
+    affiliation: East China Normal University
+  - family-names: Qian
+    given-names: Weining
+    affiliation: East China Normal University
+  - family-names: Jiang
+    given-names: Jing
+    affiliation: Beijing Nature Origin Data Technology Co., Ltd.

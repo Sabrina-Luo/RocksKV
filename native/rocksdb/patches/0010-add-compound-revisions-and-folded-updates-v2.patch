@@ -1,0 +1,1021 @@
+diff --git a/include/rocksdb/revkv_document_c.h b/include/rocksdb/revkv_document_c.h
+index 5c8865b..4008411 100644
+--- a/include/rocksdb/revkv_document_c.h
++++ b/include/rocksdb/revkv_document_c.h
+@@ -57,6 +57,10 @@ REVKV_NATIVE_API int revkv_native_patch(RevKVNativeHandle* handle,
+                                         const uint8_t* request,
+                                         size_t request_len,
+                                         RevKVNativeBuffer* result);
++REVKV_NATIVE_API int revkv_native_patch_multi(RevKVNativeHandle* handle,
++                                              const uint8_t* request,
++                                              size_t request_len,
++                                              RevKVNativeBuffer* result);
+ REVKV_NATIVE_API int revkv_native_mutation_replay(
+     RevKVNativeHandle* handle, const uint8_t* request, size_t request_len,
+     RevKVNativeBuffer* result);
+diff --git a/utilities/revkv_document/revkv_document.cc b/utilities/revkv_document/revkv_document.cc
+index 71f3e0b..cd76cf1 100644
+--- a/utilities/revkv_document/revkv_document.cc
++++ b/utilities/revkv_document/revkv_document.cc
+@@ -62,14 +62,17 @@ constexpr char kLegacyPutQuarantineMagic[] = "RVKVLPQ1";
+ constexpr char kMutationReplayMagic[] = "RVKVIDM1";
+ constexpr char kStateMagic[] = "RVKVDOC1";
+ constexpr char kOperandMagic[] = "RVKVPAT1";
+-constexpr uint16_t kRepresentationVersion = 2;
+-constexpr uint16_t kPatchOperandVersion = 3;
++constexpr char kCompoundHunksMagic[] = "RKVHMV2\0";
++constexpr uint16_t kCompoundHunksVersion = 1;
++constexpr uint16_t kRepresentationVersion = 3;
++constexpr uint16_t kPatchOperandVersion = 4;
+ constexpr uint16_t kFormatGuardSchemaVersion = 1;
+-constexpr uint16_t kWriterVersion = 4;
++constexpr uint16_t kWriterVersion = 5;
+ constexpr uint16_t kMutationReplayVersion = 1;
+ constexpr uint64_t kMaxDocumentBytes = 256ULL * 1024 * 1024;
+ constexpr uint64_t kMaxLedgerRecordBytes = 32ULL * 1024 * 1024;
+ constexpr uint32_t kMaxPatchCount = 1000000;
++constexpr uint32_t kMaxCompoundHunks = 256;
+ constexpr size_t kMaxTraceEvents = 4096;
+ 
+ struct NativeResult {
+@@ -735,6 +738,8 @@ struct Patch {
+   std::string expected_old;
+   std::string replacement;
+   std::string request_id;
++  uint32_t compound_hunk_index = 0;
++  uint32_t compound_hunk_count = 1;
+ };
+ 
+ struct StateIdentity {
+@@ -907,8 +912,9 @@ bool DecodeMutationReplay(const Slice& encoded, MutationReplay* replay) {
+       (!replay->has_source && replay->source_deleted) ||
+       (replay->operation == MutationOperation::kPatch &&
+        replay->coordinate_system != "byte" &&
+-      replay->coordinate_system != "char" &&
+-      replay->coordinate_system != "document") ||
++       replay->coordinate_system != "char" &&
++       replay->coordinate_system != "document" &&
++       replay->coordinate_system != "compound-document") ||
+       (replay->operation == MutationOperation::kPatch &&
+        replay->request_start > replay->request_end) ||
+       (replay->has_expected_epoch &&
+@@ -945,7 +951,8 @@ StateIdentity IdentityOf(const DocumentState& state) {
+   return identity;
+ }
+ 
+-void EncodePatch(const Patch& patch, std::string* out) {
++void EncodePatch(const Patch& patch, std::string* out,
++                 bool include_compound_metadata) {
+   out->push_back(static_cast<char>(patch.kind));
+   uint8_t flags = 0;
+   if (patch.expected_epoch.has_value()) flags |= 1;
+@@ -964,9 +971,14 @@ void EncodePatch(const Patch& patch, std::string* out) {
+   PutBytes32(patch.expected_old, out);
+   PutBytes32(patch.replacement, out);
+   PutBytes32(patch.request_id, out);
++  if (include_compound_metadata) {
++    PutU32(patch.compound_hunk_index, out);
++    PutU32(patch.compound_hunk_count, out);
++  }
+ }
+ 
+-bool DecodePatch(BinaryReader* reader, Patch* patch) {
++bool DecodePatch(BinaryReader* reader, Patch* patch,
++                 bool include_compound_metadata) {
+   uint8_t kind = 0;
+   uint8_t flags = 0;
+   uint64_t epoch = 0;
+@@ -990,7 +1002,18 @@ bool DecodePatch(BinaryReader* reader, Patch* patch) {
+   if ((flags & 2) != 0) patch->expected_generation = generation;
+   if ((flags & 4) != 0) patch->expected_hash = hash;
+   patch->has_expected_old = (flags & 8) != 0;
+-  return !patch->request_id.empty();
++  if (include_compound_metadata) {
++    if (!reader->U32(&patch->compound_hunk_index) ||
++        !reader->U32(&patch->compound_hunk_count)) {
++      return false;
++    }
++  } else {
++    patch->compound_hunk_index = 0;
++    patch->compound_hunk_count = 1;
++  }
++  return !patch->request_id.empty() && patch->compound_hunk_count != 0 &&
++         patch->compound_hunk_count <= kMaxCompoundHunks &&
++         patch->compound_hunk_index < patch->compound_hunk_count;
+ }
+ 
+ struct PatchOperand {
+@@ -1003,7 +1026,7 @@ std::string EncodeOperand(const std::vector<Patch>& patches,
+   std::string out(kOperandMagic, sizeof(kOperandMagic) - 1);
+   PutU16(kPatchOperandVersion, &out);
+   PutU32(static_cast<uint32_t>(patches.size()), &out);
+-  for (const Patch& patch : patches) EncodePatch(patch, &out);
++  for (const Patch& patch : patches) EncodePatch(patch, &out, true);
+   out.push_back(static_cast<char>(arm_natural_rebase_after_patches ? 1 : 0));
+   return out;
+ }
+@@ -1016,7 +1039,8 @@ bool DecodeOperand(const Slice& encoded, PatchOperand* operand) {
+   if (!reader.Bytes(sizeof(kOperandMagic) - 1, &magic) ||
+       magic != std::string(kOperandMagic, sizeof(kOperandMagic) - 1) ||
+       !reader.U16(&version) ||
+-      (version != 1 && version != 2 && version != kPatchOperandVersion) ||
++      (version != 1 && version != 2 && version != 3 &&
++       version != kPatchOperandVersion) ||
+       !reader.U32(&count) || count > kMaxPatchCount) {
+     return false;
+   }
+@@ -1024,11 +1048,13 @@ bool DecodeOperand(const Slice& encoded, PatchOperand* operand) {
+   operand->patches.reserve(count);
+   for (uint32_t i = 0; i < count; ++i) {
+     Patch patch;
+-    if (!DecodePatch(&reader, &patch)) return false;
++    if (!DecodePatch(&reader, &patch, version == kPatchOperandVersion)) {
++      return false;
++    }
+     operand->patches.push_back(std::move(patch));
+   }
+   operand->arm_natural_rebase_after_patches = false;
+-  if (version == kPatchOperandVersion) {
++  if (version >= 3) {
+     uint8_t flags = 0;
+     if (!reader.U8(&flags) || (flags & ~1) != 0) return false;
+     operand->arm_natural_rebase_after_patches = (flags & 1) != 0;
+@@ -1073,7 +1099,7 @@ std::string EncodeState(const DocumentState& state) {
+   PutU64(state.base.size(), &out);
+   out.append(state.base);
+   PutU32(static_cast<uint32_t>(state.patches.size()), &out);
+-  for (const Patch& patch : state.patches) EncodePatch(patch, &out);
++  for (const Patch& patch : state.patches) EncodePatch(patch, &out, true);
+   PutU64(state.policy_patch_bytes, &out);
+   EncodeStateIdentity(state.natural_rebase_source, &out);
+   EncodeStateIdentity(state.rebase_publication_source, &out);
+@@ -1089,7 +1115,8 @@ bool DecodeState(const Slice& encoded, DocumentState* state) {
+   uint32_t patch_count = 0;
+   if (!reader.Bytes(sizeof(kStateMagic) - 1, &magic) ||
+       magic != std::string(kStateMagic, sizeof(kStateMagic) - 1) ||
+-      !reader.U16(&version) || (version != 1 && version != 2) ||
++      !reader.U16(&version) ||
++      (version != 1 && version != 2 && version != kRepresentationVersion) ||
+       !reader.U16(&flags) ||
+       (flags & static_cast<uint16_t>(version == 1 ? ~1 : ~7)) != 0 ||
+       !reader.U64(&state->epoch) || !reader.U64(&state->revision) ||
+@@ -1107,10 +1134,13 @@ bool DecodeState(const Slice& encoded, DocumentState* state) {
+   state->patches.reserve(patch_count);
+   for (uint32_t i = 0; i < patch_count; ++i) {
+     Patch patch;
+-    if (!DecodePatch(&reader, &patch)) return false;
++    if (!DecodePatch(&reader, &patch,
++                     version == kRepresentationVersion)) {
++      return false;
++    }
+     state->patches.push_back(std::move(patch));
+   }
+-  if (version == 2) {
++  if (version >= 2) {
+     if (!reader.U64(&state->policy_patch_bytes) ||
+         !DecodeStateIdentity(&reader, &state->natural_rebase_source) ||
+         !DecodeStateIdentity(&reader, &state->rebase_publication_source)) {
+@@ -1148,6 +1178,9 @@ struct ReadProjection {
+   std::string latest;
+   std::string ordered_patches_json;
+   uint64_t patch_replay_steps = 0;
++  uint64_t logical_revision_count = 0;
++  uint64_t compound_revision_count = 0;
++  uint64_t hunk_count = 0;
+   uint64_t ordered_patch_serializations = 0;
+   bool ordered_json_requested = false;
+   bool overlay_requested = false;
+@@ -1158,6 +1191,87 @@ struct ReadProjection {
+   std::vector<ProjectionBlock> blocks;
+ };
+ 
++bool SameCompoundHeader(const Patch& first, const Patch& other) {
++  return first.expected_revision == other.expected_revision &&
++         first.expected_epoch == other.expected_epoch &&
++         first.expected_generation == other.expected_generation &&
++         first.expected_hash == other.expected_hash &&
++         first.request_id == other.request_id &&
++         first.compound_hunk_count == other.compound_hunk_count;
++}
++
++bool CollectCompoundGroup(const std::vector<Patch>& patches, size_t start,
++                          std::vector<const Patch*>* group,
++                          std::string* error) {
++  group->clear();
++  if (start >= patches.size()) {
++    *error = "compound patch group starts outside the Patch chain";
++    return false;
++  }
++  const Patch& first = patches[start];
++  const size_t count = first.compound_hunk_count;
++  if (first.compound_hunk_index != 0 || count == 0 ||
++      count > kMaxCompoundHunks || start + count > patches.size()) {
++    *error = "compound patch group metadata is incomplete";
++    return false;
++  }
++  for (size_t index = 0; index < count; ++index) {
++    const Patch& patch = patches[start + index];
++    if (!SameCompoundHeader(first, patch) ||
++        patch.compound_hunk_index != index) {
++      *error = "compound patch group metadata is inconsistent";
++      return false;
++    }
++    group->push_back(&patch);
++  }
++  return true;
++}
++
++bool ApplyCompoundToContent(const std::vector<const Patch*>& group,
++                            const std::string& current, std::string* next,
++                            std::string* error) {
++  if (group.empty()) {
++    *error = "compound patch group is empty";
++    return false;
++  }
++  next->clear();
++  next->reserve(current.size());
++  size_t cursor = 0;
++  for (const Patch* raw : group) {
++    const Patch& patch = *raw;
++    if (patch.start > patch.end || patch.end > current.size() ||
++        patch.start < cursor || !IsUtf8Boundary(current, patch.start) ||
++        !IsUtf8Boundary(current, patch.end)) {
++      *error = "compound hunk ranges are not ordered disjoint UTF-8 boundaries";
++      return false;
++    }
++    const std::string old = current.substr(
++        static_cast<size_t>(patch.start),
++        static_cast<size_t>(patch.end - patch.start));
++    if (patch.has_expected_old && old != patch.expected_old) {
++      *error = "compound hunk expected bytes do not match the source snapshot";
++      return false;
++    }
++    if (patch.kind == PatchKind::kInsert && patch.start != patch.end) {
++      *error = "compound insert requires start_byte == end_byte";
++      return false;
++    }
++    if (patch.kind == PatchKind::kDelete && !patch.replacement.empty()) {
++      *error = "compound delete requires an empty replacement";
++      return false;
++    }
++    next->append(current, cursor, static_cast<size_t>(patch.start) - cursor);
++    next->append(patch.replacement);
++    cursor = static_cast<size_t>(patch.end);
++  }
++  next->append(current, cursor, current.size() - cursor);
++  if (next->size() > kMaxDocumentBytes || !IsValidUtf8(*next)) {
++    *error = "compound patch result is not a valid bounded UTF-8 document";
++    return false;
++  }
++  return true;
++}
++
+ std::string PatchKindName(PatchKind kind);
+ 
+ std::string ProjectionBlockId(const DocumentState& state, size_t ordinal,
+@@ -1299,48 +1413,79 @@ bool BuildReadProjection(const DocumentState& state,
+   projection->latest = state.base;
+   projection->ordered_patches_json = build_ordered_json ? "[" : "";
+   projection->patch_replay_steps = 0;
++  projection->logical_revision_count = 0;
++  projection->compound_revision_count = 0;
++  projection->hunk_count = 0;
+   projection->ordered_patch_serializations = 0;
+   projection->ordered_json_requested = build_ordered_json;
+   projection->overlay_requested = build_latest_blocks;
+   projection->overlay_supported = true;
+   projection->blocks.clear();
+   if (build_latest_blocks) InitializeProjectionBlocks(state, projection);
+-  for (size_t patch_index = 0; patch_index < state.patches.size();
+-       ++patch_index) {
+-    const Patch& patch = state.patches[patch_index];
+-    if (patch.start > patch.end || patch.end > projection->latest.size() ||
+-        !IsUtf8Boundary(projection->latest, patch.start) ||
+-        !IsUtf8Boundary(projection->latest, patch.end)) {
+-      *error = "stored patch has invalid UTF-8 byte boundaries";
++  size_t patch_index = 0;
++  while (patch_index < state.patches.size()) {
++    std::vector<const Patch*> group;
++    if (!CollectCompoundGroup(state.patches, patch_index, &group, error)) {
+       return false;
+     }
+-    if (build_ordered_json) {
+-      if (patch_index != 0) projection->ordered_patches_json.push_back(',');
+-      // Capturing the removed preimage, Base64 encoding both payloads, and
+-      // escaping JSON is required only by ORDERED.  Materialization, Merge,
+-      // compaction, and CPU Rebase must remain a pure validation/replay path.
+-      const std::string removed = projection->latest.substr(
+-          static_cast<size_t>(patch.start),
+-          static_cast<size_t>(patch.end - patch.start));
+-      projection->ordered_patches_json +=
+-          "{\"end_byte\":" + std::to_string(patch.end) +
+-          ",\"expected_revision\":" +
+-          std::to_string(patch.expected_revision) + ",\"kind\":" +
+-          JsonEscape(PatchKindName(patch.kind)) + ",\"removed_base64\":" +
+-          JsonEscape(Base64Encode(removed)) +
+-          ",\"replacement_base64\":" +
+-          JsonEscape(Base64Encode(patch.replacement)) +
+-          ",\"request_id\":" + JsonEscape(patch.request_id) +
+-          ",\"start_byte\":" + std::to_string(patch.start) + "}";
+-      ++projection->ordered_patch_serializations;
++    const std::string source_snapshot = projection->latest;
++    for (size_t group_index = 0; group_index < group.size(); ++group_index) {
++      const Patch& patch = *group[group_index];
++      if (patch.start > patch.end || patch.end > source_snapshot.size() ||
++          !IsUtf8Boundary(source_snapshot, patch.start) ||
++          !IsUtf8Boundary(source_snapshot, patch.end)) {
++        *error = "stored patch has invalid UTF-8 byte boundaries";
++        return false;
++      }
++      if (build_ordered_json) {
++        if (patch_index + group_index != 0) {
++          projection->ordered_patches_json.push_back(',');
++        }
++        const std::string removed = source_snapshot.substr(
++            static_cast<size_t>(patch.start),
++            static_cast<size_t>(patch.end - patch.start));
++        projection->ordered_patches_json +=
++            "{\"compound_hunk_count\":" +
++            std::to_string(patch.compound_hunk_count) +
++            ",\"compound_hunk_index\":" +
++            std::to_string(patch.compound_hunk_index) +
++            ",\"end_byte\":" + std::to_string(patch.end) +
++            ",\"expected_revision\":" +
++            std::to_string(patch.expected_revision) + ",\"kind\":" +
++            JsonEscape(PatchKindName(patch.kind)) +
++            ",\"removed_base64\":" + JsonEscape(Base64Encode(removed)) +
++            ",\"replacement_base64\":" +
++            JsonEscape(Base64Encode(patch.replacement)) +
++            ",\"request_id\":" + JsonEscape(patch.request_id) +
++            ",\"start_byte\":" + std::to_string(patch.start) + "}";
++        ++projection->ordered_patch_serializations;
++      }
+     }
+     if (build_latest_blocks) {
+-      ObserveOverlayPatch(patch, patch_index, projection->latest, projection);
++      // Original-snapshot coordinates remain valid when the group is replayed
++      // from the highest byte offset to the lowest.  This lets the existing
++      // block provenance machinery observe each real hunk without inventing
++      // sequential coordinates.
++      std::string overlay_current = source_snapshot;
++      for (size_t reverse = group.size(); reverse != 0; --reverse) {
++        const Patch& patch = *group[reverse - 1];
++        ObserveOverlayPatch(patch, patch_index + reverse - 1,
++                            overlay_current, projection);
++        overlay_current.replace(
++            static_cast<size_t>(patch.start),
++            static_cast<size_t>(patch.end - patch.start), patch.replacement);
++      }
+     }
+-    projection->latest.replace(
+-        static_cast<size_t>(patch.start),
+-        static_cast<size_t>(patch.end - patch.start), patch.replacement);
+-    ++projection->patch_replay_steps;
++    std::string next;
++    if (!ApplyCompoundToContent(group, source_snapshot, &next, error)) {
++      return false;
++    }
++    projection->latest = std::move(next);
++    projection->patch_replay_steps += group.size();
++    projection->hunk_count += group.size();
++    ++projection->logical_revision_count;
++    if (group.size() > 1) ++projection->compound_revision_count;
++    patch_index += group.size();
+   }
+   if (build_ordered_json) projection->ordered_patches_json.push_back(']');
+   if (!IsValidUtf8(projection->latest)) {
+@@ -1381,7 +1526,9 @@ bool SamePatch(const Patch& a, const Patch& b) {
+          a.expected_hash == b.expected_hash && a.start == b.start &&
+          a.end == b.end && a.has_expected_old == b.has_expected_old &&
+          a.expected_old == b.expected_old &&
+-         a.replacement == b.replacement && a.request_id == b.request_id;
++         a.replacement == b.replacement && a.request_id == b.request_id &&
++         a.compound_hunk_index == b.compound_hunk_index &&
++         a.compound_hunk_count == b.compound_hunk_count;
+ }
+ 
+ void AppendOptionalUint(const std::optional<uint64_t>& value,
+@@ -1434,6 +1581,77 @@ Hash PatchRequestDigest(const std::string& key, const Patch& patch,
+   return Sha256(material);
+ }
+ 
++NativeResult DecodeCompoundHunks(const std::string& encoded,
++                                 std::vector<Patch>* patches) {
++  BinaryReader reader{Slice(encoded)};
++  std::string magic;
++  uint16_t version = 0;
++  uint32_t count = 0;
++  if (!reader.Bytes(sizeof(kCompoundHunksMagic) - 1, &magic) ||
++      magic != std::string(kCompoundHunksMagic,
++                           sizeof(kCompoundHunksMagic) - 1) ||
++      !reader.U16(&version) || version != kCompoundHunksVersion ||
++      !reader.U32(&count) || count == 0 || count > kMaxCompoundHunks) {
++    return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_COMPOUND_HUNKS",
++                 "compound hunk payload has an invalid header");
++  }
++  patches->clear();
++  patches->reserve(count);
++  uint64_t cursor = 0;
++  for (uint32_t index = 0; index < count; ++index) {
++    Patch patch;
++    if (!reader.U64(&patch.start) || !reader.U64(&patch.end) ||
++        !reader.Bytes32(&patch.expected_old) ||
++        !reader.Bytes32(&patch.replacement)) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_COMPOUND_HUNKS",
++                   "compound hunk payload is truncated");
++    }
++    if (patch.start > patch.end || patch.start < cursor ||
++        !IsValidUtf8(patch.expected_old) ||
++        !IsValidUtf8(patch.replacement)) {
++      return Error(
++          REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_COMPOUND_HUNKS",
++          "compound hunks must be ordered disjoint ranges with UTF-8 payloads");
++    }
++    patch.has_expected_old = true;
++    patch.compound_hunk_index = index;
++    patch.compound_hunk_count = count;
++    if (patch.start == patch.end && !patch.replacement.empty()) {
++      patch.kind = PatchKind::kInsert;
++    } else if (patch.start != patch.end && patch.replacement.empty()) {
++      patch.kind = PatchKind::kDelete;
++    } else {
++      patch.kind = PatchKind::kReplace;
++    }
++    cursor = patch.end;
++    patches->push_back(std::move(patch));
++  }
++  if (!reader.Done()) {
++    return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_COMPOUND_HUNKS",
++                 "compound hunk payload contains trailing bytes");
++  }
++  return Ok("{}");
++}
++
++Hash CompoundPatchRequestDigest(
++    const std::string& key, const std::string& encoded_hunks,
++    uint64_t expected_revision, uint64_t expected_epoch,
++    const std::optional<uint64_t>& expected_generation,
++    const std::optional<Hash>& expected_hash,
++    const std::optional<Hash>& result_hash) {
++  std::string material("patch-multi\0", 12);
++  PutBytes32(key, &material);
++  PutU64(expected_revision, &material);
++  PutU64(expected_epoch, &material);
++  AppendOptionalUint(expected_generation, &material);
++  AppendOptionalHash(expected_hash, &material);
++  const Hash hunks_hash = Sha256(encoded_hunks);
++  material.append(reinterpret_cast<const char*>(hunks_hash.data()),
++                  hunks_hash.size());
++  AppendOptionalHash(result_hash, &material);
++  return Sha256(material);
++}
++
+ Hash RebaseRequestDigest(const std::string& key,
+                          const std::optional<uint64_t>& expected_revision,
+                          const std::optional<uint64_t>& expected_epoch,
+@@ -1475,6 +1693,10 @@ bool LegacyStateContainsRequestId(const DocumentState& state,
+ 
+ ApplyResult ApplyPatch(const Patch& patch, DocumentState* state,
+                        std::string* message) {
++  if (patch.compound_hunk_index != 0 || patch.compound_hunk_count != 1) {
++    *message = "compound Patch metadata requires ApplyCompoundPatches";
++    return ApplyResult::kCorruption;
++  }
+   if (state->deleted) {
+     *message = "cannot patch a deleted document";
+     return ApplyResult::kConflict;
+@@ -1548,6 +1770,79 @@ ApplyResult ApplyPatch(const Patch& patch, DocumentState* state,
+   return ApplyResult::kApplied;
+ }
+ 
++ApplyResult ApplyCompoundPatches(const std::vector<Patch>& patches,
++                                 DocumentState* state,
++                                 std::string* message) {
++  std::vector<const Patch*> group;
++  if (!CollectCompoundGroup(patches, 0, &group, message) ||
++      group.size() != patches.size()) {
++    if (message->empty()) *message = "compound request contains trailing hunks";
++    return ApplyResult::kCorruption;
++  }
++  if (patches.size() == 1 && patches.front().compound_hunk_count == 1) {
++    return ApplyPatch(patches.front(), state, message);
++  }
++  const Patch& first = patches.front();
++  if (state->deleted) {
++    *message = "cannot patch a deleted document";
++    return ApplyResult::kConflict;
++  }
++  for (size_t index = 0; index < state->patches.size(); ++index) {
++    if (state->patches[index].request_id != first.request_id) continue;
++    std::vector<const Patch*> prior;
++    if (!CollectCompoundGroup(state->patches, index, &prior, message)) {
++      return ApplyResult::kCorruption;
++    }
++    if (prior.size() != patches.size()) {
++      *message = "request_id was already used for a different compound patch";
++      return ApplyResult::kConflict;
++    }
++    for (size_t hunk = 0; hunk < patches.size(); ++hunk) {
++      if (!SamePatch(*prior[hunk], patches[hunk])) {
++        *message = "request_id was already used for a different compound patch";
++        return ApplyResult::kConflict;
++      }
++    }
++    return ApplyResult::kIdempotent;
++  }
++  if (state->revision != first.expected_revision) {
++    *message = "expected_revision does not match current revision";
++    return ApplyResult::kConflict;
++  }
++  if (first.expected_epoch.has_value() &&
++      state->epoch != *first.expected_epoch) {
++    *message = "expected_epoch does not match current epoch";
++    return ApplyResult::kConflict;
++  }
++  if (first.expected_generation.has_value() &&
++      state->generation != *first.expected_generation) {
++    *message = "expected_generation does not match current generation";
++    return ApplyResult::kConflict;
++  }
++  if (first.expected_hash.has_value() &&
++      state->latest_hash != *first.expected_hash) {
++    *message = "expected_content_sha256 does not match current content";
++    return ApplyResult::kConflict;
++  }
++  std::string latest;
++  if (!Materialize(*state, &latest, message)) return ApplyResult::kCorruption;
++  std::string next;
++  if (!ApplyCompoundToContent(group, latest, &next, message)) {
++    return ApplyResult::kConflict;
++  }
++  state->patches.insert(state->patches.end(), patches.begin(), patches.end());
++  ++state->revision;
++  state->latest_hash = Sha256(next);
++  state->last_request_id = first.request_id;
++  for (const Patch& patch : patches) {
++    state->policy_patch_bytes +=
++        static_cast<uint64_t>(patch.replacement.size()) + patch.end - patch.start;
++  }
++  state->natural_rebase_intent = false;
++  state->natural_rebase_source = StateIdentity{};
++  return ApplyResult::kApplied;
++}
++
+ struct TraceState {
+   mutable std::mutex mutex;
+   std::vector<std::string> events;
+@@ -2016,14 +2311,25 @@ class DocumentMergeOperator final : public MergeOperator,
+         merge_out->op_failure_scope = OpFailureScope::kMustMerge;
+         return false;
+       }
+-      for (const Patch& patch : decoded.patches) {
++      size_t patch_index = 0;
++      while (patch_index < decoded.patches.size()) {
++        std::vector<const Patch*> group;
+         std::string message;
+-        ApplyResult result = ApplyPatch(patch, &state, &message);
++        if (!CollectCompoundGroup(decoded.patches, patch_index, &group,
++                                  &message)) {
++          merge_out->op_failure_scope = OpFailureScope::kMustMerge;
++          return false;
++        }
++        std::vector<Patch> owned_group;
++        owned_group.reserve(group.size());
++        for (const Patch* patch : group) owned_group.push_back(*patch);
++        ApplyResult result = ApplyCompoundPatches(owned_group, &state, &message);
+         if (result == ApplyResult::kConflict ||
+             result == ApplyResult::kCorruption) {
+           merge_out->op_failure_scope = OpFailureScope::kMustMerge;
+           return false;
+         }
++        patch_index += group.size();
+       }
+       if (decoded.arm_natural_rebase_after_patches) {
+         state.natural_rebase_intent = true;
+@@ -2212,6 +2518,11 @@ std::string InferenceJson(const std::string& tenant,
+          ",\"doc_id\":" + JsonEscape(document) +
+          ",\"document_epoch\":" + std::to_string(state.epoch) +
+          ",\"generation\":" + std::to_string(state.generation) +
++         ",\"history_metrics\":{\"compound_revision_count\":" +
++         std::to_string(projection.compound_revision_count) +
++         ",\"hunk_count\":" + std::to_string(projection.hunk_count) +
++         ",\"logical_revision_count\":" +
++         std::to_string(projection.logical_revision_count) + "}" +
+          ",\"maintenance\":{\"natural_rebase_intent\":" +
+          std::string(state.natural_rebase_intent ? "true" : "false") +
+          ",\"natural_source\":" + natural_source +
+@@ -2317,11 +2628,192 @@ std::string LatestBlocksJson(const DocumentState& state,
+          "}";
+ }
+ 
++struct FoldedUpdate {
++  size_t base_start = 0;
++  size_t base_end = 0;
++  std::string expected_base;
++  std::string current;
++  std::string context_before;
++  std::string context_after;
++  uint64_t effective_revision = 0;
++  std::string granularity;
++  std::string block_id;
++};
++
++size_t Utf8Floor(const std::string& value, size_t offset) {
++  offset = std::min(offset, value.size());
++  while (offset != 0 && !IsUtf8Boundary(value, offset)) --offset;
++  return offset;
++}
++
++size_t Utf8Ceil(const std::string& value, size_t offset) {
++  offset = std::min(offset, value.size());
++  while (offset < value.size() && !IsUtf8Boundary(value, offset)) ++offset;
++  return offset;
++}
++
++void CommonUtf8Edges(const std::string& base, const std::string& current,
++                     size_t* prefix, size_t* suffix) {
++  const size_t shared = std::min(base.size(), current.size());
++  *prefix = 0;
++  while (*prefix < shared && base[*prefix] == current[*prefix]) ++*prefix;
++  *prefix = Utf8Floor(base, *prefix);
++  *suffix = 0;
++  while (*suffix < base.size() - *prefix &&
++         *suffix < current.size() - *prefix &&
++         base[base.size() - *suffix - 1] ==
++             current[current.size() - *suffix - 1]) {
++    ++*suffix;
++  }
++  while (*suffix != 0 &&
++         (!IsUtf8Boundary(base, base.size() - *suffix) ||
++          !IsUtf8Boundary(current, current.size() - *suffix))) {
++    --*suffix;
++  }
++}
++
++bool BuildFoldedUpdates(const DocumentState& state,
++                        const ReadProjection& projection,
++                        std::vector<FoldedUpdate>* updates,
++                        std::string* reconstructed) {
++  updates->clear();
++  reconstructed->clear();
++  if (!projection.overlay_supported) return false;
++  for (const ProjectionBlock& block : projection.blocks) {
++    if (!block.affected) continue;
++    const std::string base = state.base.substr(
++        block.base_start, block.base_end - block.base_start);
++    const std::string current = projection.latest.substr(
++        block.current_start, block.current_end - block.current_start);
++    if (base == current) continue;
++    size_t prefix = 0;
++    size_t suffix = 0;
++    CommonUtf8Edges(base, current, &prefix, &suffix);
++    const size_t base_changed = base.size() - prefix - suffix;
++    const size_t current_changed = current.size() - prefix - suffix;
++    FoldedUpdate update;
++    const size_t changed_total = base_changed + current_changed;
++    const size_t block_total = base.size() + current.size();
++    const bool paragraph = changed_total > 2048 ||
++                           (block_total != 0 && changed_total * 5 > block_total * 3);
++    if (paragraph) {
++      update.base_start = block.base_start;
++      update.base_end = block.base_end;
++      update.expected_base = base;
++      update.current = current;
++      update.granularity = "PARAGRAPH";
++    } else {
++      update.base_start = block.base_start + prefix;
++      update.base_end = block.base_end - suffix;
++      update.expected_base = base.substr(prefix, base_changed);
++      update.current = current.substr(prefix, current_changed);
++      // A medium-sized folded span can combine several nearby effective
++      // changes while starting in the middle of a semantic field (for
++      // example the unchanged "3." prefix of a firmware version).  Keep a
++      // bounded UTF-8-safe label context for these spans; otherwise the byte
++      // oracle is correct but the model-facing update can be semantically
++      // anonymous.  Larger fragments still avoid copying broad context.
++      update.granularity = changed_total <= 512 ? "EXACT_WITH_CONTEXT"
++                                                : "EXACT_FRAGMENT";
++      if (update.granularity == "EXACT_WITH_CONTEXT") {
++        const size_t before_start = Utf8Ceil(base, prefix > 96 ? prefix - 96 : 0);
++        const size_t after_start = base.size() - suffix;
++        const size_t after_end = Utf8Floor(
++            base, std::min(base.size(), after_start + static_cast<size_t>(96)));
++        update.context_before = base.substr(before_start, prefix - before_start);
++        update.context_after = base.substr(after_start, after_end - after_start);
++      }
++    }
++    update.effective_revision = block.latest_revision;
++    update.block_id = block.block_id;
++    updates->push_back(std::move(update));
++  }
++  size_t cursor = 0;
++  for (const FoldedUpdate& update : *updates) {
++    if (update.base_start < cursor || update.base_end < update.base_start ||
++        update.base_end > state.base.size() ||
++        state.base.substr(update.base_start,
++                          update.base_end - update.base_start) !=
++            update.expected_base) {
++      return false;
++    }
++    reconstructed->append(state.base, cursor, update.base_start - cursor);
++    reconstructed->append(update.current);
++    cursor = update.base_end;
++  }
++  reconstructed->append(state.base, cursor, state.base.size() - cursor);
++  return *reconstructed == projection.latest;
++}
++
++std::string FoldedV2Json(const DocumentState& state,
++                         const ReadProjection& projection) {
++  std::vector<FoldedUpdate> updates;
++  std::string reconstructed;
++  const bool verified =
++      BuildFoldedUpdates(state, projection, &updates, &reconstructed);
++  if (!verified) {
++    const std::string reason_code =
++        projection.overlay_supported ? "FOLDED_RECONSTRUCTION_MISMATCH"
++                                     : projection.unsupported_reason_code;
++    const std::string reason =
++        projection.overlay_supported
++            ? "base plus folded effective updates did not reconstruct latest"
++            : projection.unsupported_reason;
++    return "{\"effective_updates\":[],\"fallback\":{"
++           "\"reason\":" + JsonEscape(reason) +
++           ",\"reason_code\":" + JsonEscape(reason_code) +
++           ",\"representation_kind\":\"ORDERED\"},"
++           "\"history_semantics\":\"CURRENT_EFFECTIVE_ONLY\","
++           "\"oracle\":{\"reconstructed_sha256\":null,"
++           "\"verified\":false},"
++           "\"renderer_version\":\"rockskv.folded-updates.v4\"," 
++           "\"representation_kind\":\"FOLDED_UPDATES_V2\","
++           "\"status\":\"UNSUPPORTED\","
++           "\"summary\":{\"effective_update_count\":0,"
++           "\"folded_bytes\":0}}";
++  }
++  std::string encoded = "[";
++  size_t folded_bytes = 0;
++  for (size_t index = 0; index < updates.size(); ++index) {
++    if (index != 0) encoded.push_back(',');
++    const FoldedUpdate& update = updates[index];
++    folded_bytes += update.current.size();
++    encoded +=
++        "{\"base_end_byte\":" + std::to_string(update.base_end) +
++        ",\"base_start_byte\":" + std::to_string(update.base_start) +
++        ",\"block_id\":" + JsonEscape(update.block_id) +
++        ",\"context_after_base64\":" +
++        JsonEscape(Base64Encode(update.context_after)) +
++        ",\"context_before_base64\":" +
++        JsonEscape(Base64Encode(update.context_before)) +
++        ",\"current_base64\":" + JsonEscape(Base64Encode(update.current)) +
++        ",\"effective_revision\":" +
++        std::to_string(update.effective_revision) +
++        ",\"expected_base_base64\":" +
++        JsonEscape(Base64Encode(update.expected_base)) +
++        ",\"granularity\":" + JsonEscape(update.granularity) + "}";
++  }
++  encoded.push_back(']');
++  return "{\"effective_updates\":" + encoded +
++         ",\"fallback\":null,"
++         "\"history_semantics\":\"CURRENT_EFFECTIVE_ONLY\","
++         "\"oracle\":{\"reconstructed_sha256\":" +
++         JsonEscape(HashHex(Sha256(reconstructed))) +
++         ",\"verified\":true},"
++         "\"renderer_version\":\"rockskv.folded-updates.v4\"," 
++         "\"representation_kind\":\"FOLDED_UPDATES_V2\","
++         "\"status\":\"SUPPORTED\","
++         "\"summary\":{\"effective_update_count\":" +
++         std::to_string(updates.size()) + ",\"folded_bytes\":" +
++         std::to_string(folded_bytes) + "}}";
++}
++
+ std::string ProjectionRepresentationsJson(const std::string& tenant,
+                                           const std::string& document,
+                                           const DocumentState& state,
+                                           const ReadProjection& projection) {
+-  return "{\"FULL_LATEST\":{\"content_base64\":" +
++  return "{\"FOLDED_UPDATES_V2\":" + FoldedV2Json(state, projection) +
++         ",\"FULL_LATEST\":{\"content_base64\":" +
+          JsonEscape(Base64Encode(projection.latest)) +
+          ",\"renderer_version\":\"rockskv.full-latest.v1\"" +
+          ",\"representation_kind\":\"FULL_LATEST\",\"size_bytes\":" +
+@@ -2348,7 +2834,12 @@ std::string ProjectionBundleJson(const std::string& tenant,
+          JsonEscape(HashHex(state.latest_hash)) + ",\"tenant_id\":" +
+          JsonEscape(tenant) + "},\"representations\":" + representations +
+          ",\"schema\":\"rockskv.native.projection-bundle.v1\"" +
+-         ",\"work_counters\":{\"ordered_json_build_count\":" +
++         ",\"work_counters\":{\"compound_revision_count\":" +
++         std::to_string(projection.compound_revision_count) +
++         ",\"hunk_count\":" + std::to_string(projection.hunk_count) +
++         ",\"logical_revision_count\":" +
++         std::to_string(projection.logical_revision_count) +
++         ",\"ordered_json_build_count\":" +
+          std::string(projection.ordered_json_requested ? "1" : "0") +
+          ",\"ordered_patch_serialization_count\":" +
+          std::to_string(projection.ordered_patch_serializations) +
+@@ -2934,6 +3425,189 @@ class DocumentEngine {
+     return Ok(MutationJson("patch", tenant, document, state, false));
+   }
+ 
++  NativeResult PatchDocumentMulti(const JsonObject& request) {
++    std::string tenant;
++    std::string document;
++    NativeResult result = RequireIdentity(request, &tenant, &document);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    uint64_t expected_revision = 0;
++    result = request.RequireUint("expected_revision", &expected_revision);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    uint64_t expected_epoch = 0;
++    result = request.RequireUint("expected_epoch", &expected_epoch);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (expected_epoch == 0) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_DOCUMENT_EPOCH",
++                   "expected_epoch must be positive");
++    }
++    std::string request_id;
++    result = request.RequireString("request_id", &request_id);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (request_id.empty()) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "EMPTY_REQUEST_ID",
++                   "request_id must be non-empty");
++    }
++    std::string encoded_hunks_base64;
++    result = request.RequireString("compound_hunks_base64",
++                                   &encoded_hunks_base64);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    std::string encoded_hunks;
++    result = Base64Decode(encoded_hunks_base64, &encoded_hunks);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    std::vector<Patch> patches;
++    result = DecodeCompoundHunks(encoded_hunks, &patches);
++    if (result.status != REVKV_NATIVE_OK) return result;
++
++    std::optional<uint64_t> expected_generation;
++    result = request.OptionalUint("expected_generation", &expected_generation);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    std::string expected_hash_text;
++    result = request.RequireString("expected_content_sha256",
++                                   &expected_hash_text);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    Hash expected_hash{};
++    if (!ParseHashHex(expected_hash_text, &expected_hash)) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_SHA256",
++                   "expected_content_sha256 must be lowercase hex");
++    }
++    std::string result_hash_text;
++    result = request.RequireString("result_content_sha256", &result_hash_text);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    Hash result_hash{};
++    if (!ParseHashHex(result_hash_text, &result_hash)) {
++      return Error(REVKV_NATIVE_INVALID_ARGUMENT, "INVALID_SHA256",
++                   "result_content_sha256 must be lowercase hex");
++    }
++    bool arm_natural_rebase_after_patch = false;
++    result = request.OptionalBool("arm_natural_rebase_after_patch", false,
++                                  &arm_natural_rebase_after_patch);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    for (Patch& patch : patches) {
++      patch.expected_revision = expected_revision;
++      patch.expected_epoch = expected_epoch;
++      patch.expected_generation = expected_generation;
++      patch.expected_hash = expected_hash;
++      patch.request_id = request_id;
++    }
++
++    std::unique_lock<std::mutex> lock(write_mutex_);
++    std::unique_lock<std::shared_mutex> gate(runtime_->representation_gate);
++    result = RejectActiveInferenceLease();
++    if (result.status != REVKV_NATIVE_OK) return result;
++    const std::string key = DocumentKey(tenant, document);
++    result = RecoverPublicationLocked(key);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    const Hash request_digest = CompoundPatchRequestDigest(
++        key, encoded_hunks, expected_revision, expected_epoch,
++        expected_generation, expected_hash, result_hash);
++    bool replay_handled = false;
++    result = CheckMutationReplay(
++        key, expected_epoch, request_id, MutationOperation::kPatch,
++        request_digest, tenant, document, &replay_handled);
++    if (result.status != REVKV_NATIVE_OK || replay_handled) return result;
++    DocumentState state;
++    bool found = false;
++    result = LoadRaw(key, &state, &found);
++    if (result.status != REVKV_NATIVE_OK) return result;
++    if (!found || state.deleted) {
++      return Error(REVKV_NATIVE_NOT_FOUND, "DOCUMENT_NOT_FOUND",
++                   "document does not exist");
++    }
++    if (state.epoch != expected_epoch) {
++      return Error(REVKV_NATIVE_CONFLICT, "PATCH_CONFLICT",
++                   "expected_epoch does not match current epoch",
++                   "{\"current_revision\":" +
++                       std::to_string(state.revision) + "}");
++    }
++    if (LegacyStateContainsRequestId(state, request_id)) {
++      return Error(
++          REVKV_NATIVE_CONFLICT, "MUTATION_IDEMPOTENCY_UNVERIFIABLE",
++          "request_id is visible in legacy state without a durable replay "
++          "record; refusing to guess its operation or result");
++    }
++    const DocumentState source = state;
++    std::string message;
++    ApplyResult applied = ApplyCompoundPatches(patches, &state, &message);
++    if (applied == ApplyResult::kIdempotent) {
++      return Ok(MutationJson("patch", tenant, document, state, true));
++    }
++    if (applied == ApplyResult::kConflict) {
++      return Error(REVKV_NATIVE_CONFLICT, "PATCH_CONFLICT", message,
++                   "{\"current_revision\":" +
++                       std::to_string(state.revision) + "}");
++    }
++    if (applied == ApplyResult::kCorruption) {
++      return Error(REVKV_NATIVE_CORRUPTION, "DOCUMENT_CORRUPTION", message);
++    }
++    if (state.latest_hash != result_hash) {
++      return Error(REVKV_NATIVE_CONFLICT, "PATCH_RESULT_CONFLICT",
++                   "result_content_sha256 does not match the compound result");
++    }
++    if (arm_natural_rebase_after_patch) {
++      state.natural_rebase_intent = true;
++      state.natural_rebase_source = IdentityOf(state);
++    }
++    const std::string outbox_id =
++        MutationOutboxId(key, "patch", request_id, state);
++    MutationReplay replay;
++    replay.operation = MutationOperation::kPatch;
++    replay.document_epoch = state.epoch;
++    replay.document_key = key;
++    replay.request_id = request_id;
++    replay.request_digest = request_digest;
++    replay.has_source = true;
++    replay.source = IdentityOf(source);
++    replay.target = IdentityOf(state);
++    replay.coordinate_system = "compound-document";
++    replay.request_start = 0;
++    replay.request_end = 0;
++    replay.replacement_hash = Sha256(encoded_hunks);
++    replay.has_result_hash = true;
++    replay.result_hash = result_hash;
++    replay.arm_natural_rebase_after_patch = arm_natural_rebase_after_patch;
++    replay.has_expected_epoch = true;
++    replay.expected_epoch = expected_epoch;
++    replay.has_expected_generation = expected_generation.has_value();
++    replay.expected_generation = expected_generation.value_or(0);
++    replay.has_expected_hash = true;
++    replay.expected_hash = expected_hash;
++    WriteBatch batch;
++    batch.Merge(document_cf_, key,
++                EncodeOperand(patches, arm_natural_rebase_after_patch));
++    AppendMutationReplay(&batch, replay);
++    result = AppendMutationOutbox(
++        &batch, outbox_id,
++        MutationOutboxJson(outbox_id, "patch", tenant, document, request_id,
++                           &source, state));
++    if (result.status != REVKV_NATIVE_OK) return result;
++    WriteOptions options;
++    options.sync = true;
++    Status status = db_->Write(options, &batch);
++    if (!status.ok()) return StatusError(status, "merge compound");
++    {
++      std::lock_guard<std::mutex> trace_lock(runtime_->trace.mutex);
++      ++runtime_->trace.db_merge_calls;
++      ++runtime_->trace.dbimpl_write_calls;
++    }
++    AddTrace(runtime_,
++             "{\"event\":\"MERGE_COMPOUND\",\"hunk_count\":" +
++                 std::to_string(patches.size()) + ",\"key_base64\":" +
++                 JsonEscape(Base64Encode(key)) +
++                 ",\"natural_rebase_armed\":" +
++                 std::string(arm_natural_rebase_after_patch ? "true"
++                                                             : "false") +
++                 ",\"revision\":" + std::to_string(state.revision) + "}");
++    return Ok("{\"compound_revision\":true,\"doc_id\":" +
++              JsonEscape(document) + ",\"document_epoch\":" +
++              std::to_string(state.epoch) + ",\"generation\":" +
++              std::to_string(state.generation) + ",\"hunk_count\":" +
++              std::to_string(patches.size()) +
++              ",\"idempotent_replay\":false,\"operation\":\"patch\"" +
++              ",\"revision\":" + std::to_string(state.revision) +
++              ",\"sha256\":" + JsonEscape(HashHex(state.latest_hash)) +
++              ",\"tenant_id\":" + JsonEscape(tenant) + "}");
++  }
++
+   NativeResult GetLatest(const JsonObject& request) {
+     std::string tenant;
+     std::string document;
+@@ -4659,6 +5333,16 @@ int revkv_native_patch(RevKVNativeHandle* handle, const uint8_t* request,
+                          });
+ }
+ 
++int revkv_native_patch_multi(RevKVNativeHandle* handle,
++                             const uint8_t* request, size_t request_len,
++                             RevKVNativeBuffer* result) {
++  return HandleOperation(
++      handle, request, request_len, result, "patch_multi",
++      [](DocumentEngine& engine, const JsonObject& parsed) {
++        return engine.PatchDocumentMulti(parsed);
++      });
++}
++
+ int revkv_native_mutation_replay(RevKVNativeHandle* handle,
+                                  const uint8_t* request, size_t request_len,
+                                  RevKVNativeBuffer* result) {
